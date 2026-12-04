@@ -1,5 +1,8 @@
-# Example `evals/config.yaml`. Every key is optional; the defaults below are
-# the ones agent-exam applies when a key is absent.
+# Example `evals/config.yaml`. Every key is optional. Some values below are
+# agent-exam's own defaults, such as `default_harness` and the timeouts; the
+# rest are examples to adapt. agent-exam picks no model: an unset
+# `default_model` leaves the choice to the harness, and an unset judge model
+# falls back to `default_model`.
 
 # Harness used when a run does not pass --provider.
 default_harness: claude_code
@@ -15,11 +18,11 @@ skills_dirs:
 
 providers:
   claude_code:
-    default_model: claude-sonnet-5
-    judge_model: claude-haiku-4-5
+    default_model: claude-sonnet-5-5
+    judge_model: claude-haiku-5-5
     model_aliases:
-      sonnet: claude-sonnet-5
-      haiku: claude-haiku-4-5
+      sonnet: claude-sonnet-5-5
+      haiku: claude-haiku-5-5
     extra_args: []
     # Run agent calls non-interactively — permission prompts would block
     # subprocess evals indefinitely. `auto` lets Claude decide per-action
@@ -37,8 +40,8 @@ providers:
       - my-skills-plugin
 
   codex_cli:
-    default_model: gpt-5.6-sol
-    judge_model: gpt-5.6-luna
+    default_model: gpt-6.2-sol
+    judge_model: gpt-6-luna
     # Codex's workspace-write sandbox denies uv its default home-dir
     # locations, which both litters trajectories with permission_denied
     # calls (tripping no_permission_errors) and burns agent turns on
@@ -55,10 +58,14 @@ providers:
     network_access: true
 
   copilot_cli:
-    default_model: claude-sonnet-5
-    judge_model: gpt-5.4-mini
+    default_model: claude-sonnet-5.5
+    judge_model: gpt-6-luna
 
   opencode:
+    # OpenCode Go serves the 1017 checkpoint of DeepSeek V4.1 Flash under this
+    # id, updated in place: Go has no id pinned to a checkpoint.
+    # `opencode models opencode-go --verbose` names the one it serves, and
+    # `opencode models --refresh` updates a stale cached model list.
     default_model: opencode-go/deepseek-v4.1-flash
     judge_model: opencode-go/deepseek-v4.1-flash
     pure: true
@@ -98,7 +105,7 @@ judge:
   # Harness and model the judge runs on, whatever harness the run evaluates.
   # Default to the harness under evaluation and its `judge_model`.
   provider: claude_code
-  model: claude-haiku-4-5
+  model: claude-haiku-5-5
   timeout_seconds: 60
 
 default_task_timeout_seconds: 300
