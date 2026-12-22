@@ -8,8 +8,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
-from claude_measure_usage.parse import find_transcript_path
-
 from ..._models import _StrictModel
 from ...errors import FrameworkError, RateLimitError
 from ...mcp import canonical_server_prefix, probe_connection_check, stage_mcp_json
@@ -22,7 +20,12 @@ from .blocked_plugins import enabled_blocked_in_settings
 from .doctor_probes import blocked_plugins_in_probe, hermetic_check
 from .session_checks import skill_descriptions_in_session
 from .stream_parser import StreamState, drain_stream
-from .transcripts import classify_tool_error, load_run_result
+from .transcripts import (
+    classify_tool_error,
+    config_dir,
+    find_transcript,
+    load_run_result,
+)
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -156,14 +159,14 @@ class ClaudeCodeProvider(Provider):
                     "claude -p finished without emitting a session_id; "
                     f"stderr tail:\n{state.stderr_text()}"
                 )
-            transcript = find_transcript_path(state.session_id, str(cwd))
-            if not transcript:
+            transcript = find_transcript(state.session_id, env)
+            if transcript is None:
                 raise FrameworkError(
                     f"transcript not found for session {state.session_id} "
-                    "under ~/.claude/projects/"
+                    f"under {config_dir(env) / 'projects'}"
                 )
             return load_run_result(
-                Path(transcript),
+                transcript,
                 wall_time_seconds=run.wall_time,
                 explicit_cost_usd=state.total_cost_usd,
                 stream_detected_skill=state.detected_skill,

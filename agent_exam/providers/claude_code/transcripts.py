@@ -9,8 +9,9 @@ subagents) is walked here so we can keep the full blocks — `parse.py`'s
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from claude_measure_usage.metrics import model_aware_cost_breakdown
 from claude_measure_usage.parse import (
@@ -32,8 +33,11 @@ from ...schemas import (
     ToolCallBlock,
     Turn,
 )
-from ...trajectory_walk import record_detected_tool
+from ...trajectory_walk import iter_tool_calls, record_detected_tool
 from .skill_detect import detect_from_input
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
 
 _SKIP_ENTRY_TYPES = frozenset(
     {
@@ -47,8 +51,24 @@ _SKIP_ENTRY_TYPES = frozenset(
 )
 
 
+def config_dir(env: Mapping[str, str]) -> Path:
+    """Where a Claude Code started with *env* keeps its settings and sessions."""
+    configured = env.get("CLAUDE_CONFIG_DIR")
+    return Path(configured) if configured else Path.home() / ".claude"
+
+
+def find_transcript(session_id: str, env: Mapping[str, str]) -> Path | None:
+    """The transcript of a session of a Claude Code started with *env*.
+
+    Transcripts are filed by the working directory of the session, encoded in
+    a way of Claude Code's own, but a session id alone tells them apart.
+    """
+    projects = config_dir(env) / "projects"
+    return next(projects.glob(f"*/{session_id}.jsonl"), None)
+
+
 def _iter_jsonl(path: str):
-    with Path(path).open() as fh:
+    with Path(path).open(encoding="utf-8") as fh:
         for raw in fh:
             line = raw.strip()
             if not line:
@@ -156,7 +176,17 @@ _PERMISSION_DENIAL_PATTERNS = (
     "permission prompt keeps getting declined",
     # Explicit deny messages from approval prompts.
     "haven't granted it yet",
+    # The `auto` mode classifier turned the call down.
+    "permission for this action has been denied",
+    # `dontAsk` mode, where whatever would prompt is denied.
+    "has been denied because claude code is running in",
+    # A deny rule on a subagent type.
+    "has been denied by permission rule",
 )
+
+# A deny rule on a tool: "Permission to use Bash with command <command> has
+# been denied." The command can span lines.
+_DENIED_TOOL_RE = re.compile(r"permission to use .+ has been denied", re.DOTALL)
 
 
 def _count_tool_statuses(trajectory) -> tuple[int, int, int, int]:
@@ -199,7 +229,9 @@ def _is_permission_denial(result_str: str) -> bool:
     if not result_str:
         return False
     low = result_str.lower()
-    return any(p in low for p in _PERMISSION_DENIAL_PATTERNS)
+    return any(p in low for p in _PERMISSION_DENIAL_PATTERNS) or bool(
+        _DENIED_TOOL_RE.search(low)
+    )
 
 
 # Signals that a tool call was rejected by Claude Code's input
@@ -240,7 +272,6 @@ def classify_tool_error(
 def _block_from_content(
     block: dict,
     tool_results: dict[str, dict],
-    subagent_for_tool_use: dict[str, list[Turn]],
     turn_ts: float | None,
     zero_ts: float | None,
 ):
@@ -278,22 +309,16 @@ def _block_from_content(
             result=result_str,
             started_at=started,
             duration_ms=duration_ms,
-            subagent=subagent_for_tool_use.get(tool_use_id),
         )
     return None
 
 
-def build_trajectory(
-    transcript_path: str,
-    zero_ts: float | None = None,
-    subagent_for_tool_use: dict[str, list[Turn]] | None = None,
-) -> list[Turn]:
-    """Produce a normalized list of Turn dataclasses for one transcript.
+def build_trajectory(transcript_path: str, zero_ts: float | None = None) -> list[Turn]:
+    """Produce a normalized list of Turn dataclasses for one transcript,
+    leaving out what its subagents did.
 
     `zero_ts` is the reference epoch used for `started_at` values; when None,
     the first-entry timestamp of this transcript is used.
-    `subagent_for_tool_use` attaches pre-built subagent trajectories to
-    matching tool_use ids.
     """
     entries = list(_iter_jsonl(transcript_path))
     if zero_ts is None:
@@ -302,7 +327,6 @@ def build_trajectory(
             if ts is not None:
                 zero_ts = ts
                 break
-    subagent_for_tool_use = subagent_for_tool_use or {}
 
     tool_results = _collect_tool_results(entries)
     turns: list[Turn] = []
@@ -356,12 +380,13 @@ def build_trajectory(
             continue
 
         msg_id = msg.get("id")
-        if msg_id != current_msg_id:
+        usage = msg.get("usage") or {}
+        output_tokens = usage.get("output_tokens", 0) or 0
+        if current_turn is None or msg_id != current_msg_id:
             _flush_assistant()
-            usage = msg.get("usage") or {}
             tokens = Tokens(
                 input=usage.get("input_tokens", 0) or 0,
-                output=usage.get("output_tokens", 0) or 0,
+                output=output_tokens,
                 cache_read=usage.get("cache_read_input_tokens", 0) or 0,
             )
             ctx = (
@@ -381,6 +406,10 @@ def build_trajectory(
             )
             current_msg_id = msg_id
             current_turn_entry_ts = ts
+        else:
+            # A message is written one content block per entry, each with the
+            # output tokens counted so far.
+            current_turn.tokens.output = max(current_turn.tokens.output, output_tokens)
 
         for block in content:
             if not isinstance(block, dict):
@@ -388,7 +417,6 @@ def build_trajectory(
             built = _block_from_content(
                 block,
                 tool_results,
-                subagent_for_tool_use,
                 current_turn_entry_ts,
                 zero_ts,
             )
@@ -415,6 +443,57 @@ def _sonnet_equiv_to_usd(total_sonnet_equiv_tokens: float) -> float:
     return round(total_sonnet_equiv_tokens * 3.0 / 1_000_000.0, 6)
 
 
+def _spawning_calls(
+    main_parsed: dict, subagent_infos: list[dict]
+) -> Iterator[tuple[str, str]]:
+    """Yield, for each subagent, the id of the call that spawned it, whichever
+    agent made that call, and the path of its transcript.
+
+    The result of a call names its subagent. One that did not return, as when
+    the session was cut short, is told by the description it shares with the
+    subagent, or else as the last to precede it.
+    """
+    parsed = [main_parsed, *(parse_transcript(i["path"]) for i in subagent_infos)]
+    named: dict[str, str] = {}
+    for transcript in parsed:
+        named.update(transcript["agent_id_to_tool_use"])
+    unreturned = {
+        call["tool_use_id"]: call
+        for transcript in parsed
+        for call in transcript["agent_calls"]
+        if call["name"] == "Agent" and call["tool_use_id"] not in named.values()
+    }
+    for info in subagent_infos:
+        tool_use_id = named.get(_agent_id_from_path(info["path"]))
+        if tool_use_id is None:
+            description = info["meta"].get("description")
+            call = max(
+                (c for c in unreturned.values() if c["ts"] <= info["start_ts"]),
+                key=lambda c: (c["description"] == description, c["ts"]),
+                default=None,
+            )
+            if call is None:
+                continue
+            tool_use_id = call["tool_use_id"]
+            del unreturned[tool_use_id]
+        yield tool_use_id, info["path"]
+
+
+def _attach_subagents(trajectory: list[Turn], subagents: dict[str, list[Turn]]) -> None:
+    """Attach *subagents*, keyed by the id of the call that spawned each, to
+    the calls of *trajectory* and of one another.
+
+    Each is attached once, to the outermost call of its id, so that this stays
+    a tree even if a transcript repeats a call of another one.
+    """
+    pending = [trajectory]
+    for turns in pending:
+        for call in iter_tool_calls(turns, include_subagents=False):
+            call.subagent = subagents.pop(call.tool_use_id, None)
+            if call.subagent:
+                pending.append(call.subagent)
+
+
 def load_run_result(
     transcript_path: Path,
     wall_time_seconds: float,
@@ -437,25 +516,13 @@ def load_run_result(
     main_zero = main_parsed.get("first_entry_ts")
 
     subagent_infos = find_subagent_transcripts(str(transcript_path), main_zero or 0)
-    agent_id_to_tool_use = main_parsed.get("agent_id_to_tool_use", {})
-
-    subagent_for_tool_use: dict[str, list[Turn]] = {}
-    for info in subagent_infos:
-        # Map the subagent's agentId back to the parent tool_use_id.
-        agent_id = _agent_id_from_path(info["path"])
-        tool_use_id = agent_id_to_tool_use.get(agent_id)
-        if not tool_use_id:
-            continue
-        subagent_for_tool_use[tool_use_id] = build_trajectory(
-            info["path"],
-            zero_ts=main_zero,
-            subagent_for_tool_use=None,
-        )
-
-    trajectory = build_trajectory(
-        str(transcript_path),
-        zero_ts=main_zero,
-        subagent_for_tool_use=subagent_for_tool_use,
+    trajectory = build_trajectory(str(transcript_path), zero_ts=main_zero)
+    _attach_subagents(
+        trajectory,
+        {
+            tool_use_id: build_trajectory(path, zero_ts=main_zero)
+            for tool_use_id, path in _spawning_calls(main_parsed, subagent_infos)
+        },
     )
 
     if stream_detected_tool is not None:
@@ -565,7 +632,7 @@ def skill_listing(transcript_path: Path) -> str | None:
     """Return a session's ``skill_listing`` attachment content, or None if the
     transcript can't be read. Empty string when it holds no listing."""
     try:
-        for line in transcript_path.open():
+        for line in transcript_path.open(encoding="utf-8"):
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:

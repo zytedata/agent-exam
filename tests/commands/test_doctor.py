@@ -498,6 +498,7 @@ def test_hermetic_detects_memory_phrase_injection(tmp_path, monkeypatch):
         f"---\nname: sample\n---\n\n{sentinel_phrase}\n"
     )
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
     # Transcript contains that exact phrase (as if Claude leaked it).
     tr = _write_transcript(
@@ -512,6 +513,23 @@ def test_hermetic_detects_memory_phrase_injection(tmp_path, monkeypatch):
     result = hermetic_check(tr)
     assert result.status == "WARN"
     assert "auto-memory phrase" in result.hint
+
+
+def test_hermetic_finds_the_phrase_as_json_spells_it(tmp_path, monkeypatch):
+    """Under whichever config directory Claude Code is told to use."""
+    memory_dir = tmp_path / "config" / "projects" / "-some-proj" / "memory"
+    memory_dir.mkdir(parents=True)
+    phrase = 'Run `tools/deploy_all.sh` with the "staging" token → *never* production.'
+    (memory_dir / "note.md").write_text(phrase, encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+
+    tr = tmp_path / "session.jsonl"
+    entry = {"type": "user", "message": {"content": f"note: {phrase}"}}
+    # As Claude Code writes it, with non-ASCII characters left alone.
+    tr.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+    result = hermetic_check(tr)
+    assert result.status == "WARN"
+    assert "note.md" in result.hint
 
 
 def test_hermetic_skipped_when_transcript_missing():
