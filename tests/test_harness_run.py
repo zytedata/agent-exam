@@ -7,6 +7,7 @@ from functools import partial
 
 import pytest
 
+from agent_exam.errors import FrameworkError
 from agent_exam.providers.harness_run import (
     HarnessState,
     iter_lines,
@@ -208,6 +209,23 @@ def test_lines_break_at_lf_alone_and_are_copied_verbatim(cwd):
     )
     assert lines == ['{"a": "x\u2028y\x85z"}', "last"]
     assert raw_path.read_bytes() == text.encode()
+
+
+def test_reader_failure_is_reported_without_blocking_the_harness(cwd):
+    def drain(stdout):
+        stdout.readline()
+        raise ValueError("unexpected event")
+
+    with pytest.raises(FrameworkError, match="ValueError: unexpected event"):
+        run_harness(
+            [sys.executable, "-c", "print('x\\n' * 500_000); open('done', 'w')"],
+            cwd=cwd,
+            env=dict(os.environ),
+            state=HarnessState(),
+            drain_stdout=drain,
+            timeout_seconds=20,
+        )
+    assert (cwd / "done").exists()
 
 
 def test_raw_stream_paths_of_a_shared_cwd_do_not_collide(cwd):

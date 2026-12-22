@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import IO, TYPE_CHECKING
 
-from ..errors import ProviderTimeout
+from ..errors import FrameworkError, ProviderTimeout
 from .process_utils import (
     feed_stdin,
     kill_if_orphaned,
@@ -153,7 +153,8 @@ def run_harness(
     is how long a run cut short has to write out its session before it is
     killed.
 
-    Nothing the harness started is left running afterwards.
+    Nothing the harness started is left running afterwards. Raises
+    :class:`~agent_exam.errors.FrameworkError` if *drain_stdout* failed.
     """
     started = time.monotonic()
     process = subprocess.Popen(
@@ -166,8 +167,9 @@ def run_harness(
         start_new_session=True,
     )
     stop_watching = kill_if_orphaned(process)
+    failures: list[Exception] = []
     jobs: list[tuple[Callable, tuple]] = [
-        (drain_stdout, (process.stdout,)),
+        (_drain_to_the_end, (process.stdout, drain_stdout, failures)),
         (drain_stderr, (process.stderr, state)),
     ]
     if prompt is not None:
@@ -195,12 +197,35 @@ def run_harness(
     wall_time = time.monotonic() - started
     for thread in threads:
         thread.join(timeout=_DRAIN_TIMEOUT)
+    if failures:
+        raise FrameworkError(
+            f"could not process the output of {cmd[0]}: "
+            f"{type(failures[0]).__name__}: {failures[0]}"
+        ) from failures[0]
     return HarnessRun(
         returncode=process.returncode,
         wall_time=wall_time,
         timed_out=timed_out,
         cut_short=cut_short,
     )
+
+
+def _drain_to_the_end(
+    stdout: IO[bytes],
+    drain: Callable[[IO[bytes]], None],
+    failures: list[Exception],
+) -> None:
+    """Run *drain* on *stdout*, recording in *failures* the error it ends with.
+
+    The rest of the output is still read then, since the harness would block on
+    a full pipe until it times out.
+    """
+    try:
+        drain(stdout)
+    except Exception as exc:
+        failures.append(exc)
+        while stdout.read(65536):
+            pass
 
 
 def _wait_for_trigger(
