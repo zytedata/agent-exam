@@ -18,6 +18,7 @@ from typing import IO, TYPE_CHECKING
 
 from ..errors import FrameworkError, ProviderTimeout
 from .process_utils import (
+    INTERRUPT_GRACE,
     feed_stdin,
     kill_if_orphaned,
     kill_leftovers,
@@ -33,6 +34,16 @@ if TYPE_CHECKING:
 
 _POLL_INTERVAL = 0.05
 _DRAIN_TIMEOUT = 5
+
+_running: set[subprocess.Popen] = set()
+"""The harness processes this process is waiting for."""
+
+
+def stop_running_harnesses(grace: float) -> None:
+    """Terminate every harness this process has running, *grace* seconds after
+    asking it to exit, for a process that is to exit without unwinding."""
+    for process in list(_running):
+        terminate_tree(process, sigterm_timeout=grace)
 
 
 @dataclass
@@ -166,6 +177,7 @@ def run_harness(
         env=env,
         start_new_session=True,
     )
+    _running.add(process)
     stop_watching = kill_if_orphaned(process)
     failures: list[Exception] = []
     jobs: list[tuple[Callable, tuple]] = [
@@ -194,6 +206,7 @@ def run_harness(
         # Also what closes the pipes: a background process of the agent's can
         # hold on to them, and the drain threads would wait for it.
         kill_leftovers(process)
+        _running.discard(process)
     wall_time = time.monotonic() - started
     for thread in threads:
         thread.join(timeout=_DRAIN_TIMEOUT)
@@ -249,7 +262,7 @@ def _wait_for_trigger(
                 terminate_tree(process)
                 return True, False
     except BaseException:
-        terminate_tree(process, sigterm_timeout=0)
+        terminate_tree(process, sigterm_timeout=INTERRUPT_GRACE)
         raise
     return False, False
 

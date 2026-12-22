@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+import threading
 import time
 from functools import partial
 
 import pytest
 
 from agent_exam.errors import FrameworkError
+from agent_exam.providers import harness_run, process_utils
 from agent_exam.providers.harness_run import (
     HarnessState,
     iter_lines,
     raw_stream_path,
     run_harness,
+    stop_running_harnesses,
     timeout_error,
 )
 
@@ -164,31 +168,131 @@ def test_unsettled_trigger_run_times_out(cwd):
     assert not run.cut_short
 
 
+# Starts a child in a process group of its own, as Pi does for the commands of
+# its bash tool, and stops it only when asked to exit itself.
+_DETACHED_CHILD = """
+import os, signal, subprocess, sys, time
+child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+def stop(*args):
+    {on_sigterm}
+
+signal.signal(signal.SIGTERM, stop)
+print(child.pid)
+print(os.getpid())
+print("ready")
+time.sleep(60)
+"""
+_STOPS_ITS_CHILD = _DETACHED_CHILD.format(
+    on_sigterm="time.sleep(0.2); child.kill(); sys.exit()"
+)
+_WILL_NOT_EXIT = _DETACHED_CHILD.format(
+    on_sigterm="child.kill(); print('asked'); time.sleep(60)"
+)
+
+
+@pytest.fixture
+def interrupt_at():
+    """Have Ctrl+C pressed whenever the harness prints one of some lines."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def run(source, cwd, lines, *, watching):
+        seen: list[str] = []
+
+        def drain(stdout):
+            for line in iter_lines(stdout):
+                seen.append(line)
+                if line in lines:
+                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        with pytest.raises(KeyboardInterrupt):
+            run_harness(
+                [sys.executable, "-u", "-c", source],
+                cwd=cwd,
+                env=dict(os.environ),
+                state=_watching() if watching else HarnessState(),
+                drain_stdout=drain,
+                timeout_seconds=30,
+            )
+        return [int(line) for line in seen if line.isdigit()]
+
+    yield run
+    signal.signal(signal.SIGINT, previous)
+
+
 @pytest.mark.parametrize("watching", [True, False])
-def test_interrupt_kills_the_harness(cwd, watching, monkeypatch):
-    """Ctrl+C goes to our process group, which the harness is not part of."""
-    processes = []
+def test_interrupted_harness_can_stop_what_a_group_kill_misses(
+    cwd, watching, interrupt_at
+):
+    """Ctrl+C goes to our process group, which the harness is not part of, nor
+    is a child it gave a group of its own."""
+    started = time.monotonic()
+    child, harness = interrupt_at(_STOPS_ITS_CHILD, cwd, {"ready"}, watching=watching)
+    assert _wait_until_dead(harness)
+    assert _wait_until_dead(child)
+    # The wait is over as soon as the harness is.
+    assert time.monotonic() - started < process_utils.INTERRUPT_GRACE
 
-    def interrupt(process, *args, **kwargs):
-        processes.append(process)
-        raise KeyboardInterrupt
 
-    def poll():
-        raise KeyboardInterrupt
+@pytest.mark.parametrize("watching", [True, False])
+def test_interrupted_harness_that_will_not_exit_is_killed(
+    cwd, watching, interrupt_at, monkeypatch
+):
+    for module in (harness_run, process_utils):
+        monkeypatch.setattr(module, "INTERRUPT_GRACE", 0.3)
+    _, harness = interrupt_at(_WILL_NOT_EXIT, cwd, {"ready"}, watching=watching)
+    assert _wait_until_dead(harness)
 
-    if not watching:
-        monkeypatch.setattr(
-            "agent_exam.providers.harness_run.wait_or_terminate", interrupt
-        )
-    pid_file = cwd / "pid"
-    source = (
-        f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid()));"
-        "time.sleep(60)"
+
+@pytest.mark.parametrize("watching", [True, False])
+def test_second_interrupt_does_not_wait_for_the_harness(
+    cwd, watching, interrupt_at, monkeypatch
+):
+    for module in (harness_run, process_utils):
+        monkeypatch.setattr(module, "INTERRUPT_GRACE", 25)
+    started = time.monotonic()
+    _, harness = interrupt_at(
+        _WILL_NOT_EXIT, cwd, {"ready", "asked"}, watching=watching
     )
-    with pytest.raises(KeyboardInterrupt):
-        _run(source, cwd, state=_watching() if watching else None, poll=poll)
-    if pid_file.exists() and (pid := pid_file.read_text()):
-        assert _wait_until_dead(int(pid))
+    assert _wait_until_dead(harness)
+    assert time.monotonic() - started < 15
+
+
+@pytest.mark.parametrize(
+    ("source", "grace", "returncode"),
+    [
+        (_STOPS_ITS_CHILD, 10, 0),
+        ("import time; print('ready'); time.sleep(60)", 0, -signal.SIGKILL),
+    ],
+    ids=["asked", "killed"],
+)
+def test_the_running_harnesses_can_be_stopped_from_outside(
+    cwd, source, grace, returncode
+):
+    """By a process that is to exit without unwinding."""
+    ended = []
+    ready = threading.Event()
+
+    def go():
+        ended.append(
+            run_harness(
+                [sys.executable, "-u", "-c", source],
+                cwd=cwd,
+                env=dict(os.environ),
+                state=HarnessState(),
+                drain_stdout=lambda out: [
+                    ready.set() for line in iter_lines(out) if line == "ready"
+                ],
+                timeout_seconds=30,
+            )
+        )
+
+    thread = threading.Thread(target=go)
+    thread.start()
+    assert ready.wait(timeout=10)
+    stop_running_harnesses(grace)
+    thread.join(timeout=10)
+    assert ended[0].returncode == returncode
 
 
 def test_lines_break_at_lf_alone_and_are_copied_verbatim(cwd):
