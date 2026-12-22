@@ -192,9 +192,20 @@ cost, ±20% peak context, ±25% wall) even when assertions pass.
 
 Re-grades archived attempts against the *current* assertion definitions,
 without invoking the skill again. Each rescore writes a new
-:file:`reports/<timestamp>.json` alongside the original; the latest report is
-what ``show``, ``history`` and ``diff`` treat as current, and their
-``--report`` flags reach the older ones.
+:file:`reports/<timestamp>.json` alongside the original, with the attempts in
+scope. ``runs``, ``show``, ``history`` and ``diff`` go by the newest verdict of
+each attempt, so rescoring one task leaves the others as they were; the
+``--report`` flags of ``show`` and ``diff`` reach a single report.
+
+- An attempt that timed out or broke down keeps its ``timeout`` or ``error``:
+  there is no finished work to grade.
+- An attempt that cannot be graded, because its archive is incomplete or a judge
+  call failed, becomes an ``error``, and the others are still graded.
+- A trigger case is found in the task file by its prompt, so reordering the
+  prompts is fine. A case whose prompt is gone is skipped, with a notice.
+
+The exit code is that of ``run``: ``1`` when an attempt failed, not counting
+known issues, and ``0`` for a reality-check run whatever its verdicts.
 
 What replay costs:
 

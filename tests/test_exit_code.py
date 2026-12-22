@@ -1,5 +1,5 @@
-"""What `run` makes of its attempts: their verdicts, and the exit code that comes
-of those."""
+"""What `run` and `rescore` make of the same attempts: their verdicts, and the
+exit code that comes of those."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from agent_exam.commands import rescore
 from agent_exam.config import load_config
 from agent_exam.errors import ProviderTimeout
 from agent_exam.providers.dummy import DummyProvider
@@ -35,8 +36,9 @@ def test_exit_code(verdicts, run_mode, expected):
     assert exit_code(reports, run_mode) == expected
 
 
-def _run(root: Path, **request) -> tuple[int, dict, list]:
-    """The exit code of a run of `s::t`, its attempt.json and its verdict."""
+def _run_and_rescore(root: Path, monkeypatch, **request) -> tuple[int, int, dict, list]:
+    """The exit code of a run of `s::t` and that of its rescore, with the
+    attempt.json and the verdict in each report."""
     evals = root / "evals"
     exit_code = run(
         load_config(root),
@@ -50,6 +52,8 @@ def _run(root: Path, **request) -> tuple[int, dict, list]:
             **{"without_skill": False, **request},
         ),
     )
+    monkeypatch.chdir(root)
+    rescored = rescore.run(evals, "latest")
     [run_dir] = (evals / "runs").iterdir()
     attempt = json.loads(
         (run_dir / "artifacts" / "s" / "t" / "attempt-1" / "attempt.json").read_text()
@@ -58,7 +62,7 @@ def _run(root: Path, **request) -> tuple[int, dict, list]:
         json.loads(path.read_text())["attempts"][0]["verdict"]
         for path in (run_dir / "reports").iterdir()
     ]
-    return exit_code, attempt, verdicts
+    return exit_code, rescored, attempt, verdicts
 
 
 @pytest.fixture
@@ -75,20 +79,21 @@ def root(tmp_path) -> Path:
     return tmp_path
 
 
-def test_a_failure(root):
-    ran, attempt, verdicts = _run(root)
-    assert ran == 1
+def test_a_failure(root, monkeypatch):
+    ran, rescored, attempt, verdicts = _run_and_rescore(root, monkeypatch)
+    assert (ran, rescored) == (1, 1)
     assert attempt["error_verdict"] is None
-    assert verdicts == ["fail"]
+    assert verdicts == ["fail", "fail"]
 
 
-def test_a_reality_check(root):
-    ran, _, verdicts = _run(root, no_skills=True)
-    assert ran == 0
-    assert verdicts == ["fail"]
+def test_a_reality_check(root, monkeypatch):
+    ran, rescored, _, verdicts = _run_and_rescore(root, monkeypatch, no_skills=True)
+    assert (ran, rescored) == (0, 0)
+    assert verdicts == ["fail", "fail"]
 
 
 def test_a_timeout(root, monkeypatch):
+    """The archive is of a session cut short, which is no result to grade."""
     (root / "evals" / "suites" / "s" / "tasks" / "t.yaml").write_text(
         "kind: execute\nprompt: x\nassertions: []\n"
     )
@@ -98,7 +103,7 @@ def test_a_timeout(root, monkeypatch):
         raise ProviderTimeout("too slow", invoke(self, **kwargs))
 
     monkeypatch.setattr(DummyProvider, "invoke", timed_out)
-    ran, attempt, verdicts = _run(root)
-    assert ran == 1
+    ran, rescored, attempt, verdicts = _run_and_rescore(root, monkeypatch)
+    assert (ran, rescored) == (1, 1)
     assert attempt["error_verdict"] == "timeout"
-    assert verdicts == ["timeout"]
+    assert verdicts == ["timeout", "timeout"]

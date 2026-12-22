@@ -4,32 +4,39 @@ Does NOT re-run the agent. Reads archived `attempt.json` + `trajectory.json`
 per attempt, reconstructs a RunResult, loads the CURRENT task YAML, and runs
 the scoring pass. Writes a new `reports/<ts>.json` alongside prior reports.
 
-Judge assertions consult the per-run `judge-cache.json` (populated during
-the original run in step 4); same criterion + same archived output + same
-judge model → cache hit, no LLM call.
+An attempt that timed out or broke down stays what it is: there is no
+finished work to grade.
+
+Judge assertions consult the per-run `judge-cache.json`; the same prompt to
+the same judge → cache hit, no LLM call.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import click
 
 from ..clock import report_timestamp, utc_now_iso
 from ..config import Config, load_config
-from ..errors import UsageError
+from ..errors import FrameworkError, RunError, UsageError
 from ..judge import JudgeCache, build_judge_call
+from ..mcp import connection_check
 from ..providers import get_provider
-from ..report import AttemptReport, report_to_dict, score_attempt
+from ..report import AttemptReport, exit_code, report_to_dict, score_attempt
 from ..scoring_context import ScoringContext
 from ..serde import run_result_from_artifacts, write_json
 from ..tasks import Task, load_task
+from ..trajectory_walk import user_messages
 from ._loader import RunData, load_run, parse_run_spec
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from ..schemas import RunResult
 
 
 def run(evals_dir: Path, scope_spec: str) -> int:
@@ -42,7 +49,11 @@ def run(evals_dir: Path, scope_spec: str) -> int:
     cfg = load_config()
     data = load_run(evals_dir, scope.run_id)
 
-    targets = _find_targets(data, scope.suite, scope.task)
+    initial: dict[tuple[str, str, int], dict] = {}
+    if data.reports:
+        for a in data.reports[0].attempts:
+            initial[a["suite"], a["task"], a["attempt"]] = a
+    targets = _find_targets(data, initial, scope.suite, scope.task)
     if not targets:
         if scope.suite and scope.task:
             raise UsageError(
@@ -58,33 +69,16 @@ def run(evals_dir: Path, scope_spec: str) -> int:
 
     started = utc_now_iso()
     reports: list[AttemptReport] = []
-    for suite, task_name, attempt_n in targets:
-        task, _task_yaml = _load_current_task(evals_dir, suite, task_name)
-
-        attempt_json_path = data.paths.attempt_json(suite, task_name, attempt_n)
-        trajectory_path = data.paths.trajectory_json(suite, task_name, attempt_n)
-        if not attempt_json_path.exists() or not trajectory_path.exists():
-            raise UsageError(
-                f"attempt artifacts missing for {suite}::{task_name}::attempt-{attempt_n}: "
-                f"need both attempt.json and trajectory.json under {data.paths.run_dir}"
-            )
-        attempt_json = json.loads(attempt_json_path.read_text())
-        trajectory_json = json.loads(trajectory_path.read_text())
-        run_result = run_result_from_artifacts(attempt_json, trajectory_json)
-        attempt_cwd = data.paths.attempt_cwd(suite, task_name, attempt_n)
-
-        report = score_attempt(
-            task,
-            attempt_n,
-            run_result,
-            attempt_cwd,
-            context=context,
-            provider_name=data.run_json.get("config", {}).get("provider", ""),
-        )
+    for key in targets:
+        report = _rescore_attempt(evals_dir, data, key, initial.get(key, {}), context)
+        if report is None:
+            continue
         reports.append(report)
         click.echo(
             f"{report.verdict.upper():<4} {report.suite}::{report.task} attempt-{report.attempt}"
         )
+    if not reports:
+        raise UsageError(f"nothing in {data.run_id} can be graded with the task files")
 
     finished = utc_now_iso()
     scope_dict = _scope_dict(scope.suite, scope.task)
@@ -97,37 +91,117 @@ def run(evals_dir: Path, scope_spec: str) -> int:
     click.echo("")
     click.echo(f"New report: {out_path}")
     click.echo(f"Inspect:    uv run agent-exam show {data.run_id}")
-    if all(r.verdict == "pass" for r in reports):
-        return 0
-    return 1
+    return exit_code(reports, data.run_mode)
+
+
+def _rescore_attempt(
+    evals_dir: Path,
+    data: RunData,
+    key: tuple[str, str, int],
+    initial: dict,
+    context: ScoringContext,
+) -> AttemptReport | None:
+    """Grade one archived attempt; None when the task files no longer have the
+    trigger case it ran.
+
+    *initial* is its entry in the report of the run itself. Whatever keeps the
+    attempt from being graded is an error of that attempt alone.
+    """
+    suite, task_name, attempt_n = key
+    label = f"{suite}::{task_name} attempt-{attempt_n}"
+    try:
+        attempt_json = data.load_attempt_metadata(*key) or {}
+        verdict = _error_verdict(attempt_json, initial)
+        if verdict is None:
+            run_result = _archived_result(data, key, attempt_json)
+            task = _load_current_task(evals_dir, suite, task_name, run_result)
+            if task is None:
+                click.echo(
+                    f"skipped {label}: its prompt is no longer in the task file",
+                    err=True,
+                )
+                return None
+            return score_attempt(
+                task,
+                attempt_n,
+                run_result,
+                data.paths.attempt_cwd(*key),
+                context=context,
+                provider_name=data.provider,
+            )
+    except RunError:
+        raise
+    except Exception as exc:
+        click.echo(f"scoring error {label}: {exc!r}", err=True)
+        verdict = "error"
+    return AttemptReport(
+        suite=suite,
+        task=task_name,
+        attempt=attempt_n,
+        verdict=verdict,
+        assertions=[],
+        known_issue=initial.get("known_issue"),
+    )
+
+
+def _error_verdict(attempt_json: dict, initial: dict) -> str | None:
+    """How the attempt itself ended if it did not finish, else None.
+
+    An attempt that left no attempt.json, or one from before it had an
+    `error_verdict`, has that in its *initial* report entry.
+    """
+    if "error_verdict" in attempt_json:
+        return attempt_json["error_verdict"]
+    verdict = initial.get("verdict")
+    if verdict == "error" and attempt_json:
+        # Either an MCP server was missing or the scoring failed, and the
+        # latter is what a rescore can make good.
+        connected = connection_check(
+            attempt_json.get("mcp_server_status"),
+            attempt_json.get("mcp_servers_attached") or (),
+        )
+        return "error" if connected.status == "FAIL" else None
+    return verdict if verdict in ("timeout", "error") else None
+
+
+def _archived_result(
+    data: RunData, key: tuple[str, str, int], attempt_json: dict
+) -> RunResult:
+    trajectory_path = data.paths.trajectory_json(*key)
+    if not attempt_json or not trajectory_path.exists():
+        raise FrameworkError(
+            f"needs both attempt.json and trajectory.json in {trajectory_path.parent}"
+        )
+    return run_result_from_artifacts(
+        attempt_json, json.loads(trajectory_path.read_text())
+    )
 
 
 def _load_current_task(
-    evals_dir: Path, suite: str, task_name: str
-) -> tuple[Task, Path]:
-    """Find the task YAML that produced `task_name` and return the matching Task.
+    evals_dir: Path, suite: str, task_name: str, run_result: RunResult
+) -> Task | None:
+    """Find the current definition of the task *run_result* is an attempt at.
 
     For `kind: execute` the YAML stem equals the task name. For `kind: trigger`
-    each YAML expands into N cases named `<stem>-<index>`; strip the trailing
-    `-<digits>` to find the source YAML.
+    each YAML expands into cases named `<stem>-<index>`. Editing its lists
+    moves cases to other indices, so the case is looked up by the prompt that
+    was sent, and there is None when the YAML has it no more.
     """
     tasks_dir = evals_dir / "suites" / suite / "tasks"
-    # 1) Exact match — covers kind: execute.
     direct = tasks_dir / f"{task_name}.yaml"
     if direct.exists():
-        expanded = load_task(direct, suite)
-        for t in expanded:
+        for t in load_task(direct, suite):
             if t.name == task_name:
-                return t, direct
-    # 2) Trigger case: strip trailing `-<digits>` and try the base YAML.
+                return t
     m = re.match(r"^(.*)-(\d+)$", task_name)
     if m:
         base = tasks_dir / f"{m.group(1)}.yaml"
         if base.exists():
-            expanded = load_task(base, suite)
-            for t in expanded:
-                if t.name == task_name:
-                    return t, base
+            sent = user_messages(run_result.trajectory)
+            for t in load_task(base, suite):
+                if t.prompt.strip() in sent:
+                    return replace(t, name=task_name)
+            return None
     raise UsageError(
         f"task YAML not found for {suite}::{task_name} under {tasks_dir}. "
         "Rescore needs the current task YAML — was it renamed or removed?"
@@ -135,40 +209,24 @@ def _load_current_task(
 
 
 def _find_targets(
-    data: RunData, suite: str | None, task: str | None
+    data: RunData,
+    initial: dict[tuple[str, str, int], dict],
+    suite: str | None,
+    task: str | None,
 ) -> list[tuple[str, str, int]]:
-    """Walk `artifacts/` for every (suite, task, attempt-N) actually on disk.
-
-    Uses the filesystem as source of truth rather than the initial report,
-    so rescore works even on runs that partially failed before a report
-    file was written.
+    """Every (suite, task, attempt) in scope, whether it is in the *initial*
+    report or on disk: a crashed attempt leaves nothing in `artifacts/`, and an
+    interrupted run has no report.
     """
-    artifacts = data.paths.artifacts_dir
-    if not artifacts.is_dir():
-        return []
-
-    targets: list[tuple[str, str, int]] = []
-    for suite_dir in sorted(artifacts.iterdir()):
-        if not suite_dir.is_dir():
-            continue
-        if suite is not None and suite_dir.name != suite:
-            continue
-        for task_dir in sorted(suite_dir.iterdir()):
-            if not task_dir.is_dir():
-                continue
-            if task is not None and task_dir.name != task:
-                continue
-            for attempt_dir in sorted(task_dir.iterdir()):
-                if not attempt_dir.is_dir():
-                    continue
-                if not attempt_dir.name.startswith("attempt-"):
-                    continue
-                try:
-                    n = int(attempt_dir.name.split("-", 1)[1])
-                except (IndexError, ValueError):
-                    continue
-                targets.append((suite_dir.name, task_dir.name, n))
-    return targets
+    found = set(initial)
+    for attempt_dir in data.paths.artifacts_dir.glob("*/*/attempt-*"):
+        n = attempt_dir.name.removeprefix("attempt-")
+        if n.isdigit():
+            task_dir = attempt_dir.parent
+            found.add((task_dir.parent.name, task_dir.name, int(n)))
+    return sorted(
+        key for key in found if suite in (None, key[0]) and task in (None, key[1])
+    )
 
 
 def _build_rescore_context(cfg: Config, data: RunData) -> ScoringContext:
@@ -178,10 +236,7 @@ def _build_rescore_context(cfg: Config, data: RunData) -> ScoringContext:
     originally ran — the point of rescore is to apply current graders /
     judging to frozen outputs.
     """
-    provider_name = (
-        data.run_json.get("config", {}).get("provider") or cfg.default_harness
-    )
-    provider = get_provider(provider_name)
+    provider = get_provider(data.provider or cfg.default_harness)
     judge_call = build_judge_call(cfg, provider)
 
     skills_excluded = frozenset(
@@ -206,7 +261,7 @@ def _scope_dict(suite: str | None, task: str | None) -> dict | None:
 
 def _unique_report_path(data: RunData, base_ts: str) -> Path:
     """Avoid overwriting an existing report file when a rescore runs in the
-    same second as the initial report. Appends `-2`, `-3`, ... on collision.
+    same second as the report before it. Appends `-2`, `-3`, ... on collision.
     """
     candidate = data.paths.report_file(base_ts)
     if not candidate.exists():
