@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from ..._models import _StrictModel
-from ...errors import FrameworkError
+from ...errors import FrameworkError, RateLimitError
 from ...mcp import probe_connection_check, stage_mcp_json
 from ..base import Provider
 from ..child_env import build_child_env
@@ -106,7 +106,7 @@ class CopilotCliProvider(Provider):
 
         cwd = cwd.resolve()
         raw_path = raw_stream_path(cwd)
-        state = StreamState(provider=self)
+        state = StreamState()
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
         run = run_harness(
@@ -121,17 +121,18 @@ class CopilotCliProvider(Provider):
             build_run_result,
             state,
             wall_time_seconds=run.wall_time,
-            stream_detected_skill=state.detected_skill,
             raw_transcript_path=raw_path,
             user_prompt=prompt,
         )
         if run.timed_out:
-            raise timeout_error("copilot -p", timeout_seconds, load)
+            raise timeout_error("copilot", timeout_seconds, load)
         if run.failed:
-            raise FrameworkError(
-                f"copilot -p exited with {run.returncode}. "
-                f"stderr tail:\n{state.stderr_text()}"
+            message = (
+                f"copilot exited with {run.returncode}: {state.error or 'no detail'}"
             )
+            if state.rate_limited:
+                raise RateLimitError(message)
+            raise FrameworkError(f"{message}\nstderr tail:\n{state.stderr_text()}")
         return load()
 
     def get_global_skills(self) -> list[str]:

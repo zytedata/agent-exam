@@ -312,13 +312,12 @@ def _graded(result: RunResult) -> bool:
 
 
 def test_copilot_negative_case_does_not_settle_on_the_first_message():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch as copilot
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     state.skill_detection_enabled = True
     state.target_tool = _TARGET
     state.mcp_server_names = ("files",)
@@ -338,13 +337,12 @@ def test_copilot_negative_case_does_not_settle_on_the_first_message():
 
 
 def test_copilot_negative_case_does_not_settle_on_turn_end():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch as copilot
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     state.skill_detection_enabled = True
     state.target_tool = _TARGET
     state.negative_trigger_mode = True
@@ -486,13 +484,12 @@ def test_codex_records_the_call_its_session_may_not_have():
 
 
 def test_copilot_cuts_a_positive_case_on_another_servers_tool():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch as copilot
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     state.skill_detection_enabled = True
     state.target_tool = _TARGET
     state.mcp_server_names = ("files", "notes")

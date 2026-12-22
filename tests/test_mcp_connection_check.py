@@ -63,14 +63,13 @@ _COPILOT_INIT = {
 
 
 def test_copilot_stream_records_server_statuses():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch
     from agent_exam.providers.copilot_cli.transcripts import build_run_result
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     _dispatch(json.dumps(_COPILOT_INIT), state)
 
     assert state.mcp_server_status == {"files": "connected", "remote": "failed"}
