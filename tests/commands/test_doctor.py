@@ -14,8 +14,16 @@ from textwrap import dedent
 from typing import TYPE_CHECKING
 
 from agent_exam.commands import doctor
+from agent_exam.providers.base import Provider
 from agent_exam.providers.claude_code.doctor_probes import hermetic_check
-from agent_exam.schemas import Metrics, RunResult, Tokens
+from agent_exam.schemas import (
+    CheckResult,
+    Metrics,
+    RunResult,
+    TextBlock,
+    Tokens,
+    Turn,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -39,9 +47,8 @@ def _run(
     monkeypatch, root: Path, omitted_model_labels: dict[str, str] | None = None
 ) -> tuple[int, list]:
     monkeypatch.chdir(root)
-    # Replace the provider so doctor does not shell out to the real harness.
-    from agent_exam.schemas import CheckResult
 
+    # Replace the provider so doctor does not shell out to the real harness.
     class _FakeProvider:
         def __init__(self, name: str):
             self.name = name
@@ -154,7 +161,7 @@ def test_missing_judge_model_warns_about_provider_omitted_model(tmp_path, monkey
     assert exit_code == 0
 
 
-def test_unknown_default_harness_is_warn(tmp_path, monkeypatch):
+def test_unknown_harness_fails(tmp_path, monkeypatch, capsys):
     root = _make_project(
         tmp_path,
         dedent(
@@ -167,15 +174,12 @@ def test_unknown_default_harness_is_warn(tmp_path, monkeypatch):
         ),
     )
     (root / "build" / "codex" / "skills").mkdir(parents=True)
-    # get_provider("codex") fails → provider check FAILs, doctor exits 2.
-
-    def fake_get_provider(name):
-        raise ValueError(f"unknown provider {name!r}")
-
     monkeypatch.chdir(root)
-    monkeypatch.setattr("agent_exam.commands.doctor.get_provider", fake_get_provider)
-    exit_code = doctor.run(no_llm=True)
-    assert exit_code == 2
+    for no_llm in (True, False):
+        assert doctor.run(no_llm=no_llm) == 2
+        assert "codex provider" in capsys.readouterr().out
+    assert doctor.run(no_llm=True, provider="nope") == 2
+    assert "nope provider" in capsys.readouterr().out
 
 
 def test_round_trip_check_not_invoked_under_no_llm(tmp_path, monkeypatch):
@@ -207,6 +211,45 @@ def test_config_parse_error_is_fail(tmp_path, monkeypatch):
     assert any(r.name == "config" and r.status == "FAIL" for r in results)
 
 
+class _ProbedProvider(Provider):
+    """Answers a round trip with *reply*, and records what it was sent."""
+
+    def __init__(self, name: str, reply: str = "ok", label: str | None = None):
+        self.name = name
+        self.reply = reply
+        self.omitted_model_label = label
+        self.invocations: list[dict] = []
+
+    def stage_mcp_config(self, tmp_root, cfg, names=None):
+        return {"mcp_server_names": list(cfg.mcp_servers)}
+
+    def invoke(self, **kwargs):
+        self.invocations.append(kwargs)
+        return RunResult(
+            trajectory=[Turn(role="assistant", content=[TextBlock(text=self.reply)])],
+            metrics=Metrics(
+                wall_time_seconds=1.25,
+                tokens=Tokens(),
+                cost_usd=None,
+                peak_context=0,
+                turn_count=1,
+            ),
+        )
+
+    def probe_checks(self, result, cfg=None):
+        return [CheckResult(name="session", status="OK", hint="")]
+
+
+def _round_trips(
+    monkeypatch, root: Path, *providers: _ProbedProvider
+) -> list[CheckResult]:
+    """The round-trip checks of the harness that the first of *providers* is."""
+    by_name = {p.name: p for p in providers}
+    for module in ("commands.doctor", "judge.dispatch"):
+        monkeypatch.setattr(f"agent_exam.{module}.get_provider", by_name.__getitem__)
+    return doctor._round_trip_checks(doctor.load_config(root), providers[0].name)
+
+
 def test_round_trip_check_handles_unknown_cost(tmp_path, monkeypatch):
     root = _make_project(
         tmp_path,
@@ -219,31 +262,11 @@ def test_round_trip_check_handles_unknown_cost(tmp_path, monkeypatch):
             """
         ),
     )
-    monkeypatch.chdir(root)
-
-    class _FakeProvider:
-        def invoke(self, *a, **kw):
-            return RunResult(
-                trajectory=[],
-                metrics=Metrics(
-                    wall_time_seconds=1.25,
-                    tokens=Tokens(),
-                    cost_usd=None,
-                    peak_context=0,
-                    turn_count=1,
-                ),
-                model="gpt-5-mini",
-            )
-
-        def probe_checks(self, result, cfg=None):
-            return []
-
-    monkeypatch.setattr(
-        "agent_exam.commands.doctor.get_provider", lambda name: _FakeProvider()
-    )
-
-    results = doctor._round_trip_check(doctor.load_config(root), "copilot_cli")
-    assert results[0].status == "OK"
+    results = _round_trips(monkeypatch, root, _ProbedProvider("copilot_cli"))
+    assert [(r.name, r.status) for r in results] == [
+        ("copilot_cli round-trip", "OK"),
+        ("session", "OK"),
+    ]
     assert "cost    ?   " in results[0].hint
 
 
@@ -258,35 +281,95 @@ def test_round_trip_check_uses_provider_omitted_model_label(tmp_path, monkeypatc
             """
         ),
     )
-    monkeypatch.chdir(root)
-
-    class _FakeProvider:
-        omitted_model_label = "custom CLI default model"
-
-        def invoke(self, *a, **kw):
-            assert kw["model"] == ""
-            return RunResult(
-                trajectory=[],
-                metrics=Metrics(
-                    wall_time_seconds=0.5,
-                    tokens=Tokens(),
-                    cost_usd=0,
-                    peak_context=0,
-                    turn_count=1,
-                ),
-                model=None,
-            )
-
-        def probe_checks(self, result, cfg=None):
-            return []
-
-    monkeypatch.setattr(
-        "agent_exam.commands.doctor.get_provider", lambda name: _FakeProvider()
-    )
-
-    results = doctor._round_trip_check(doctor.load_config(root), "custom_cli")
+    provider = _ProbedProvider("custom_cli", label="custom CLI default model")
+    results = _round_trips(monkeypatch, root, provider)
+    assert provider.invocations[0]["model"] == ""
     assert results[0].status == "OK"
     assert "model=custom CLI default model" in results[0].hint
+
+    # Without one there is no telling what to run.
+    provider.omitted_model_label = None
+    [result] = _round_trips(monkeypatch, root, provider)
+    assert result.status == "WARN"
+    assert "no default_model or judge_model" in result.hint
+
+
+def test_round_trip_without_a_reply_fails(tmp_path, monkeypatch):
+    root = _make_project(tmp_path, _GOOD_CONFIG)
+    provider = _ProbedProvider("claude_code", reply=" ")
+    results = _round_trips(monkeypatch, root, provider)
+    assert results[0].status == "FAIL"
+    assert "ended without a reply" in results[0].hint
+
+
+def test_round_trip_that_breaks_down_fails(tmp_path, monkeypatch):
+    root = _make_project(tmp_path, _GOOD_CONFIG)
+    provider = _ProbedProvider("claude_code")
+    provider.invoke = lambda **_: (_ for _ in ()).throw(RuntimeError("no auth"))
+    [result] = _round_trips(monkeypatch, root, provider)
+    assert result.status == "FAIL"
+    assert "RuntimeError: no auth" in result.hint
+
+
+_JUDGED_ELSEWHERE = """\
+default_harness: claude_code
+mcp_servers:
+  files:
+    command: sh
+judge:
+  provider: codex_cli
+  model: gpt-judge
+providers:
+  claude_code:
+    default_model: sonnet
+    judge_model: haiku
+    extra_args: [--one]
+  codex_cli:
+    extra_args: [--two]
+"""
+
+
+def test_round_trip_uses_the_configured_judge_model(tmp_path, monkeypatch):
+    config = _JUDGED_ELSEWHERE.replace("provider: codex_cli", "provider: claude_code")
+    root = _make_project(tmp_path, config)
+    provider = _ProbedProvider("claude_code")
+    assert len(_round_trips(monkeypatch, root, provider)) == 2
+    assert [i["model"] for i in provider.invocations] == ["gpt-judge"]
+
+
+def test_a_judge_on_another_harness_gets_a_round_trip_of_its_own(tmp_path, monkeypatch):
+    root = _make_project(tmp_path, _JUDGED_ELSEWHERE)
+    harness, judge = _ProbedProvider("claude_code"), _ProbedProvider("codex_cli", "")
+    results = _round_trips(monkeypatch, root, harness, judge)
+    assert [(r.name, r.status) for r in results] == [
+        ("claude_code round-trip", "OK"),
+        ("session", "OK"),
+        ("codex_cli judge round-trip", "FAIL"),
+    ]
+    [run], [judged] = harness.invocations, judge.invocations
+    assert run["model"] == "sonnet"
+    assert run["provider_options"]["mcp_server_names"] == ["files"]
+    # The judge is called without the servers under evaluation.
+    assert judged["model"] == "gpt-judge"
+    assert judged["provider_options"] == {"extra_args": ["--two"]}
+
+
+def test_the_judges_harness_is_checked_too(tmp_path, monkeypatch):
+    root = _make_project(
+        tmp_path, "default_harness: claude_code\njudge: {provider: codex_cli}\n"
+    )
+    _exit_code, results = _run(monkeypatch, root)
+    assert [r.name for r in results].count("fake provider ok") == 2
+
+
+def test_an_unknown_judge_provider_fails(tmp_path, monkeypatch, capsys):
+    config = _JUDGED_ELSEWHERE.replace("claude_code", "dummy")
+    root = _make_project(tmp_path, config.replace("codex_cli", "nope"))
+    monkeypatch.chdir(root)
+    assert doctor.run() == 2
+    out = capsys.readouterr().out
+    assert "nope provider" in out
+    assert "round-trip" not in out
 
 
 # --- Suite checks ----------------------------------------------------------

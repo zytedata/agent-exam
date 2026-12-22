@@ -245,8 +245,9 @@ browser; the authorization server sends the browser back to a listener on
     agent-exam doctor --no-llm     # no token cost
 
 Verifies the project root, the config, harness auth and the judge model, and
-makes a real round-trip call to confirm the harness is reachable. Run it first
-after installing.
+makes a real round-trip call to confirm the harness is reachable and replies,
+using the judge model. When ``judge.provider`` puts the judge on another
+harness, that one is checked and called too. Run it first after installing.
 
 It also validates every suite statically: each task's YAML parses, every
 assertion's type and config are well formed, and every referenced fixture
