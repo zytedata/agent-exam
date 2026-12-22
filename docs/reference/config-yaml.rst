@@ -152,11 +152,15 @@ Common fields
 ``blocked_plugins``
     Plugin names whose presence in the active Claude Code session would
     invalidate eval results — typically a plugin shipping the same skills you
-    stage from ``skills_dirs``. Claude Code loads user-enabled plugins
-    additively, so the plugin's copy would load alongside the staged one and
-    ``--without-skill`` could not exclude it. The runner warns at run start if
-    a blocked plugin is enabled, and ``doctor`` warns if one appears in the
-    loaded skill listing.
+    stage from ``skills_dirs``. The plugin's copy would load alongside the
+    staged one, and ``--without-skill`` could not exclude it.
+
+    Runs use ``--setting-sources project,local``, so the plugins enabled in
+    your own :file:`~/.claude/settings.json` do not load into them. One can
+    still get in through managed settings, a fixture's
+    :file:`.claude/settings.json` or ``extra_args``. ``doctor`` warns if a
+    blocked plugin appears in the skill listing of its probe session, which
+    shows all of those but a fixture's settings.
 
 ``opencode``
 ------------
