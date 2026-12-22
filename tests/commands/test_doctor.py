@@ -14,6 +14,7 @@ from textwrap import dedent
 from typing import TYPE_CHECKING
 
 from agent_exam.commands import doctor
+from agent_exam.providers import PROVIDERS, DummyProvider
 from agent_exam.providers.base import Provider
 from agent_exam.providers.claude_code.doctor_probes import hermetic_check
 from agent_exam.schemas import (
@@ -140,6 +141,7 @@ def test_missing_judge_model_is_warn(tmp_path, monkeypatch):
 
 
 def test_missing_judge_model_warns_about_provider_omitted_model(tmp_path, monkeypatch):
+    monkeypatch.setitem(PROVIDERS, "custom_cli", DummyProvider)
     root = _make_project(
         tmp_path,
         dedent(
@@ -271,6 +273,7 @@ def test_round_trip_check_handles_unknown_cost(tmp_path, monkeypatch):
 
 
 def test_round_trip_check_uses_provider_omitted_model_label(tmp_path, monkeypatch):
+    monkeypatch.setitem(PROVIDERS, "custom_cli", DummyProvider)
     root = _make_project(
         tmp_path,
         dedent(

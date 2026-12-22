@@ -205,6 +205,15 @@ def test_yaml_parses_task_known_issue(tmp_path):
     assert tasks[0].known_issue == "whole task flaky; track in Linear"
 
 
+def test_a_known_issue_of_a_trigger_file_is_one_of_all_its_cases(tmp_path):
+    p = tmp_path / "t.yaml"
+    p.write_text(
+        "kind: trigger\nskill: demo\nknown_issue: too vague\n"
+        "positive: [a]\nnegative: [b]\n"
+    )
+    assert [t.known_issue for t in load_task(p, "my-suite")] == ["too vague"] * 2
+
+
 def test_yaml_rejects_non_string_known_issue(tmp_path):
     p = tmp_path / "t.yaml"
     p.write_text(

@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-import yaml
 from pydantic import (
     Field,
     TypeAdapter,
@@ -21,6 +20,7 @@ from ._models import (
     render_validation_error,
 )
 from ._validate import (
+    load_yaml_mapping,
     reject_unknown_keys,
     require_str,
     require_str_list,
@@ -120,6 +120,13 @@ class Task:
 # built from the validated model.
 
 
+def _env_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    # `DEBUG: true` reaches the agent as written, not as Python's "True".
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
 class _Setup(_StrictModel):
     fixture: str | None = None
     env: dict[str, str | None] = Field(default_factory=dict)
@@ -132,10 +139,7 @@ class _Setup(_StrictModel):
         # "deliberately unset" case.
         if not isinstance(v, dict):
             return v
-        return {
-            str(k): (val if val is None or isinstance(val, str) else str(val))
-            for k, val in v.items()
-        }
+        return {str(k): _env_str(val) for k, val in v.items()}
 
 
 _ProviderSections: type[_StrictModel] = create_model(
@@ -159,6 +163,8 @@ class _TaskCommonModel(_ProviderSections, _StrictModel):  # type: ignore[misc, v
     concurrency_group: str | None = None
     tags: list[str] = Field(default_factory=list)
     mcp_servers: list[str] | None = None
+    # On a trigger file, every case of it is expected to fail.
+    known_issue: str | None = None
 
     def _provider_configs(self) -> dict[str, Any]:
         """Build the {name: typed-model} dict the runtime expects,
@@ -179,7 +185,6 @@ class _ExecuteTaskModel(_TaskCommonModel):
     # already-built `Assertion` dataclasses; `list[Any]` keeps pydantic
     # from second-guessing them.
     assertions: list[Any] = Field(default_factory=list)
-    known_issue: str | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -311,10 +316,7 @@ def load_task(path: Path, suite: str, suite_tags: Iterable[str] = ()) -> list[Ta
 
     *suite_tags* are added to whatever tags the file declares.
     """
-    with path.open() as fh:
-        raw = yaml.safe_load(fh) or {}
-    if not isinstance(raw, dict):
-        raise UsageError(f"{path}: task file must be a YAML mapping")
+    raw = load_yaml_mapping(path, "task file")
     # The discriminated union dispatches on `kind`; default to execute
     # for the common bare task.
     if "kind" not in raw:
@@ -402,6 +404,7 @@ def _tasks_from_trigger(
             target_tool=m.mcp_tool.target if m.mcp_tool else None,
             should_trigger=should_trigger,
             provider_configs=provider_configs,
+            known_issue=m.known_issue,
             mcp_servers=m.mcp_servers,
         )
 
@@ -427,11 +430,21 @@ def list_suites(evals_dir: Path) -> list[str]:
     )
 
 
-def list_tasks(evals_dir: Path, suite: str) -> list[str]:
+def _reject_misnamed(path: Path, name: str) -> None:
+    """Raise UsageError if *path*, which nothing would read, exists."""
+    if path.exists():
+        raise UsageError(f"{path}: rename it to {name}, or it is not read")
+
+
+def _task_files(evals_dir: Path, suite: str) -> list[Path]:
     tasks_dir = evals_dir / "suites" / suite / "tasks"
-    if not tasks_dir.is_dir():
-        return []
-    return sorted(p.stem for p in tasks_dir.glob("*.yaml"))
+    for path in sorted(tasks_dir.glob("*.yml")):
+        _reject_misnamed(path, f"{path.stem}.yaml")
+    return sorted(tasks_dir.glob("*.yaml"))
+
+
+def list_tasks(evals_dir: Path, suite: str) -> list[str]:
+    return [p.stem for p in _task_files(evals_dir, suite)]
 
 
 def load_suite_config(evals_dir: Path, suite: str) -> SuiteConfig:
@@ -444,12 +457,10 @@ def load_suite_config(evals_dir: Path, suite: str) -> SuiteConfig:
         available = ", ".join(suites) or "(none)"
         raise UsageError(f"no suite {suite!r}; available: {available}")
     config_path = evals_dir / "suites" / suite / "suite.yml"
+    _reject_misnamed(config_path.with_suffix(".yaml"), config_path.name)
     if not config_path.exists():
         return SuiteConfig()
-    with config_path.open() as fh:
-        raw = yaml.safe_load(fh) or {}
-    if not isinstance(raw, dict):
-        raise UsageError(f"{config_path}: suite config must be a YAML mapping")
+    raw = load_yaml_mapping(config_path, "suite config")
     try:
         return SuiteConfig.model_validate(raw)
     except ValidationError as exc:
@@ -463,39 +474,40 @@ def load_suite(
     if suite not in suites:
         available = ", ".join(suites) or "(none)"
         raise UsageError(f"no suite {suite!r}; available: {available}")
-    tasks_dir = evals_dir / "suites" / suite / "tasks"
-    files = sorted(tasks_dir.glob("*.yaml"))
-    # A single fanned-out trigger case ("<stem>-<n>", from "<suite>::<task>::<n>")
-    # has no file of its own; match its parent file and keep only that case.
-    case_name: str | None = None
+    files = _task_files(evals_dir, suite)
     if task_filter is not None:
-        matched = [f for f in files if f.stem == task_filter]
-        if not matched:
-            stem, _, idx = task_filter.rpartition("-")
-            if idx.isdigit():
-                parent = [f for f in files if f.stem == stem]
-                if parent:
-                    matched, case_name = parent, task_filter
-        if not matched:
+        # A single fanned-out trigger case ("<stem>-<n>", from
+        # "<suite>::<task>::<n>") has no file of its own, but a parent file.
+        stem, _, idx = task_filter.rpartition("-")
+        wanted = {task_filter, stem} if idx.isdigit() else {task_filter}
+        files = [f for f in files if f.stem in wanted]
+        if not files:
             available = ", ".join(list_tasks(evals_dir, suite)) or "(none)"
             raise UsageError(
                 f"no task {task_filter!r} in suite {suite!r}. Available: {available}"
             )
-        files = matched
     suite_tags = load_suite_config(evals_dir, suite).tags
-    out: list[Task] = []
-    for f in files:
-        out.extend(load_task(f, suite, suite_tags))
-    if case_name is not None:
-        selected = [t for t in out if t.name == case_name]
-        if not selected:
-            n = len(out)
+    out = [task for f in files for task in load_task(f, suite, suite_tags)]
+    sources: dict[str, Path] = {}
+    for task in out:
+        other = sources.setdefault(task.name, task.source_path)
+        if other != task.source_path:
             raise UsageError(
-                f"no trigger case {case_name!r} in suite {suite!r}: "
-                f"{files[0].stem!r} has {n} case(s) (indices 0..{n - 1})"
+                f"suite {suite!r}: {other.name} and {task.source_path.name} both "
+                f"make a task named {task.name!r}; rename one"
             )
-        out = selected
-    return out
+    if task_filter is None:
+        return out
+    selected = [t for t in out if t.source_path.stem == task_filter] or [
+        t for t in out if t.name == task_filter
+    ]
+    if not selected:
+        n = len(out)
+        raise UsageError(
+            f"no trigger case {task_filter!r} in suite {suite!r}: "
+            f"{files[0].stem!r} has {n} case(s) (indices 0..{n - 1})"
+        )
+    return selected
 
 
 def expand_specs(
@@ -550,6 +562,9 @@ def select_by_tags(
     its :file:`suite.yml`, taken from *suite_tags*: asking for one suite by
     name asks for what that suite is, while a tag on an individual task still
     keeps that task out.
+
+    *specs* are the ones the user wrote: a ``"*"`` names no suite, however
+    many it matches.
     """
     by_default = set() if all_tags else set(default_excluded) - set(include)
     suites = {suite for suite, _ in specs}
@@ -563,7 +578,7 @@ def select_by_tags(
         (t.suite, t.name)
         for t in tasks
         if any(
-            t.suite == suite and task in (t.source_path.stem, t.name)
+            suite in ("*", t.suite) and task in (t.source_path.stem, t.name)
             for suite, task in named
         )
     }
