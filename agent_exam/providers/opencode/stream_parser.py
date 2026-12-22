@@ -19,6 +19,9 @@ class StreamState(HarnessState):
     """What the reader threads learn from OpenCode's events and logs."""
 
     session_id: str | None = None
+    # What the `error` events hold, which is all OpenCode says about a run it
+    # gave up on.
+    errors: list[dict] = field(default_factory=list)
 
     detected_skill: SkillInvocation | None = None
     # The tool a tool-target run was cut on, as OpenCode spells it, and the
@@ -43,10 +46,18 @@ def drain_stream(
         _dispatch(line, state)
 
 
+# How a log line starts, in OpenCode 1.17 and in earlier versions:
+#   timestamp=2026-12-22T00:00:00.000Z level=INFO run=4f1c message=…
+#   INFO  2026-08-19T08:57:53 +5ms service=mcp …
+_ROUTINE_LOG = re.compile(r"(?:timestamp=\S+ level=)?(?:INFO|DEBUG)\b")
+# Enough of a line to tell whether it is a routine one.
+_LEVEL_KNOWN = re.compile(r"(?!timestamp=).{10}|timestamp=\S+ level=\w+\s", re.DOTALL)
+
 _MCP_LOG = re.compile(r"\bservice=mcp\b.*?\bkey=(\S+)")
 _MCP_CONNECTED = "create() successfully created client"
-_ROUTINE_LOG_LEVELS = ("INFO ", "DEBUG ")
-_ROUTINE_PREFIX_LEN = max(len(level) for level in _ROUTINE_LOG_LEVELS)
+_MCP_UNAVAILABLE = re.compile(
+    r'\bmessage="server unavailable" .*?\bkey=(\S+).*?\bstatus=(\w+)'
+)
 
 
 def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
@@ -73,26 +84,32 @@ def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
             del buf[: newline_idx + 1]
             line = raw_line.decode("utf-8", errors="replace")
             _dispatch_log(line, state)
-            if not line.startswith(_ROUTINE_LOG_LEVELS):
+            if not _ROUTINE_LOG.match(line):
                 state.stderr_tail.extend(raw_line[flushed:])
             flushed = 0
         pending = bytes(buf)
-        if len(pending) >= _ROUTINE_PREFIX_LEN and len(pending) > flushed:
+        if len(pending) > flushed:
             pending_text = pending.decode("utf-8", errors="replace")
-            if not pending_text.startswith(_ROUTINE_LOG_LEVELS):
+            if _LEVEL_KNOWN.match(pending_text) and not _ROUTINE_LOG.match(
+                pending_text
+            ):
                 state.stderr_tail.extend(pending[flushed:])
                 flushed = len(pending)
     pending = bytes(buf)
     if len(pending) > flushed:
         pending_text = pending.decode("utf-8", errors="replace")
-        if not pending_text.startswith(_ROUTINE_LOG_LEVELS):
+        if not _ROUTINE_LOG.match(pending_text):
             state.stderr_tail.extend(pending[flushed:])
 
 
 def _dispatch_log(line: str, state: StreamState) -> None:
     """Track the MCP connection statuses opencode logs to stderr.
 
-    A server is announced as ``found`` when its config is read, and again
+    From 1.17 on, only a server that is not available is mentioned, so every
+    other one counts as connected as soon as there is such a line. Without
+    one there is no telling, and no status is recorded.
+
+    Before that, a server is announced as ``found`` when its config is read, and again
     once its client exists. Whatever can go wrong in between — a command
     that is not on `PATH`, a URL that does not answer — leaves it at the
     first line with no further mention, so ``found`` starts a server off as
@@ -101,6 +118,12 @@ def _dispatch_log(line: str, state: StreamState) -> None:
     ``found`` line (a second config read racing the first) can't undo an
     already-successful connection.
     """
+    match = _MCP_UNAVAILABLE.search(line)
+    if match is not None:
+        if state.mcp_server_status is None:
+            state.mcp_server_status = dict.fromkeys(state.mcp_server_names, "connected")
+        state.mcp_server_status[match[1]] = match[2]
+        return
     match = _MCP_LOG.search(line)
     if match is None:
         return
@@ -131,9 +154,12 @@ def _dispatch(line: str, state: StreamState) -> None:
         state.session_id = sid
 
     event_type = event.get("type")
-    part = event.get("part") or {}
+    part = _object(event.get("part"))
 
-    if event_type == "step_finish":
+    if event_type == "error":
+        state.errors.append(_object(event.get("error")))
+
+    elif event_type == "step_finish":
         if (
             state.skill_detection_enabled
             and state.negative_trigger_mode
@@ -147,10 +173,14 @@ def _dispatch(line: str, state: StreamState) -> None:
         _dispatch_skill_detection(part, state)
 
 
+def _object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def _dispatch_skill_detection(part: dict, state: StreamState) -> None:
     tool = part.get("tool")
     call_id = part.get("callID", "")
-    tool_state = part.get("state") or {}
+    tool_state = _object(part.get("state"))
     tool_status = tool_state.get("status")
 
     if state.target_tool:
@@ -172,7 +202,7 @@ def _dispatch_skill_detection(part: dict, state: StreamState) -> None:
         return
 
     if tool == "skill" and tool_status in ("completed", "error"):
-        skill_name = (tool_state.get("input") or {}).get("name")
+        skill_name = _object(tool_state.get("input")).get("name")
         if skill_name:
             state.detected_skill = SkillInvocation(
                 skill_name=skill_name,

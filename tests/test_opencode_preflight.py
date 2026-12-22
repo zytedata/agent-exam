@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_exam.providers.opencode.provider import OpenCodeProvider
+
+
+@pytest.fixture(autouse=True)
+def _no_config_of_the_developer(monkeypatch):
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+
 
 # --- get_global_skills ------------------------------------------------------
 
@@ -41,6 +50,28 @@ def test_global_skills_discovers_skills(tmp_path, monkeypatch):
     provider = OpenCodeProvider()
     skills = provider.get_global_skills()
     assert sorted(skills) == ["other-skill", "scrape-codegen"]
+
+
+def test_global_skills_in_every_place_opencode_looks(tmp_path, monkeypatch):
+    dirs = [
+        "xdg/opencode/skill",
+        "xdg/opencode/skills",
+        "home/.opencode/skill",
+        "home/.opencode/skills",
+        "custom/skills",
+        "home/.claude/skills",
+        "home/.agents/skills",
+    ]
+    for number, path in enumerate(dirs):
+        (tmp_path / path / f"skill-{number}").mkdir(parents=True)
+        (tmp_path / path / f"skill-{number}" / "SKILL.md").write_text("# skill")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "custom"))
+
+    assert sorted(OpenCodeProvider().get_global_skills()) == [
+        f"skill-{number}" for number in range(len(dirs))
+    ]
 
 
 # --- preflight global-skills check ------------------------------------------

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import uuid
 from functools import partial
@@ -10,7 +12,12 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, field_validator
 
 from ..._models import _StrictModel
-from ...errors import FrameworkError
+from ...errors import (
+    AgentExamError,
+    FrameworkError,
+    RateLimitError,
+    RateLimitExhausted,
+)
 from ...mcp import probe_connection_check, resolve_servers
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
@@ -20,6 +27,15 @@ from .stream_parser import StreamState, drain_stderr, drain_stream
 from .transcripts import build_run_result
 
 _RATE_LIMIT_STATUSES = frozenset({429, 529})
+_RATE_LIMITED_RE = re.compile(
+    r"rate limit|too many requests|rate increased too quickly", re.IGNORECASE
+)
+# A plan or a budget that is used up: another try soon after gets no further.
+_PLAN_EXHAUSTED_RE = re.compile(
+    r"quota exceeded\. check your plan|insufficient_quota|upgrade to plus"
+    r"|FreeUsageLimitError|GoUsageLimitError",
+    re.IGNORECASE,
+)
 
 
 class OpenCodeTaskConfig(_StrictModel):
@@ -79,7 +95,10 @@ class OpenCodeProvider(Provider):
     def task_options(
         self, task_cfg: OpenCodeTaskConfig | None, framework_cfg, task_kind: str
     ) -> dict:
-        opts: dict = {"pure": framework_cfg.pure}
+        opts: dict = {
+            "pure": framework_cfg.pure,
+            "extra_args": list(framework_cfg.extra_args),
+        }
         explicit_perm = task_cfg.permission if task_cfg else None
         if explicit_perm is not None:
             opts["permission"] = dict(explicit_perm)
@@ -110,7 +129,7 @@ class OpenCodeProvider(Provider):
             # Whether each server connected is logged and nothing else
             # reports it — not the JSON stream, not the exit code.
             cmd.extend(["--print-logs", "--log-level", "INFO"])
-        cmd.append(prompt)
+        cmd.extend(provider_options.get("extra_args") or [])
 
         env = build_child_env()
         permission_config = build_permission_config(
@@ -149,6 +168,9 @@ class OpenCodeProvider(Provider):
             drain_stdout=partial(drain_stream, state=state, raw_path=raw_path),
             drain_stderr=drain_stderr,
             timeout_seconds=timeout_seconds,
+            # Given as an argument, a prompt with a space in it reaches the
+            # model in quotes.
+            prompt=prompt,
             # OpenCode defers shutdown until the current inference step
             # finishes (~2s), then runs tool calls in the extra step. The
             # default grace of 1s lets the DB flush before SIGKILL but stops
@@ -175,9 +197,11 @@ class OpenCodeProvider(Provider):
         if run.timed_out:
             raise timeout_error("opencode run", timeout_seconds, load)
         if run.failed:
-            raise FrameworkError(
+            raise _failure(
                 f"opencode run exited with {run.returncode}. "
-                f"stderr tail:\n{state.stderr_text()}"
+                f"errors: {'; '.join(map(_error_text, state.errors)) or '(none)'}\n"
+                f"stderr tail:\n{state.stderr_text()}",
+                state.errors,
             )
         return load()
 
@@ -217,19 +241,18 @@ class OpenCodeProvider(Provider):
         }
 
     def get_global_skills(self) -> list[str]:
-        """Discover global skills from ``~/.config/opencode/skills/``
-        (native) and ``~/.claude/skills/`` (Claude compatibility)."""
+        """The skills OpenCode loads from outside the project: those in its
+        own config directories, and those it shares with other harnesses."""
         from ..skill_staging import discover_skills
 
-        global_paths = [
-            Path.home() / ".config" / "opencode" / "skills",
-            Path.home() / ".claude" / "skills",
-        ]
-        skills: list[str] = []
-        for p in global_paths:
-            if p.is_dir():
-                skills.extend(name for name, _ in discover_skills([p]))
-        return skills
+        home = Path.home()
+        config_home = os.environ.get("XDG_CONFIG_HOME") or home / ".config"
+        config_dirs = [Path(config_home, "opencode"), home / ".opencode"]
+        if os.environ.get("OPENCODE_CONFIG_DIR"):
+            config_dirs.append(Path(os.environ["OPENCODE_CONFIG_DIR"]))
+        paths = [path / name for path in config_dirs for name in ("skill", "skills")]
+        paths += [home / ".claude" / "skills", home / ".agents" / "skills"]
+        return [name for path in paths for name, _ in discover_skills([path])]
 
     def preflight(self, cfg=None) -> list[CheckResult]:
         results: list[CheckResult] = []
@@ -287,6 +310,33 @@ class OpenCodeProvider(Provider):
 # Bare-string "deny" on these tools may cause opencode to hang in headless
 # mode (a known opencode bug). Object syntax {"*": "deny"} is safe.
 _BARE_DENY_HANG_TOOLS = frozenset({"bash", "edit", "write", "read"})
+
+
+def _error_text(error: dict) -> str:
+    data = error.get("data")
+    message = data.get("message") if isinstance(data, dict) else None
+    return f"{error.get('name')}: {message}" if message else json.dumps(error)
+
+
+def _failure(message: str, errors: list[dict]) -> AgentExamError:
+    """The error that a run OpenCode gave up on with *errors* is."""
+    if _PLAN_EXHAUSTED_RE.search(json.dumps(errors)):
+        return RateLimitExhausted(message)
+    for error in errors:
+        data = error.get("data")
+        if isinstance(data, dict) and (
+            data.get("statusCode") in _RATE_LIMIT_STATUSES
+            or _RATE_LIMITED_RE.search(str(data.get("message")))
+        ):
+            return RateLimitError(message, _retry_after(data))
+    return FrameworkError(message)
+
+
+def _retry_after(data: dict) -> float | None:
+    try:
+        return float(data["responseHeaders"]["retry-after"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def build_permission_config(

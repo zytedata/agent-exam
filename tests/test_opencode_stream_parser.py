@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
+from agent_exam.config import ProviderConfig
+from agent_exam.errors import FrameworkError, RateLimitError, RateLimitExhausted
 from agent_exam.providers.opencode.provider import OpenCodeProvider
 from agent_exam.providers.opencode.stream_parser import StreamState, _dispatch
 
@@ -192,3 +196,124 @@ def test_is_same_skill():
     assert is_same_skill("plugin:scrape-codegen", "scrape-codegen")
     assert is_same_skill("scrape-codegen", "plugin:scrape-codegen")
     assert not is_same_skill("scrape-codegen", "other-skill")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"type": "tool_use", "part": []}',
+        '{"type": "tool_use", "part": {"tool": "skill", "state": "done"}}',
+        (
+            '{"type": "tool_use", "part": {"tool": "skill", "state": '
+            '{"status": "completed", "input": "x"}}}'
+        ),
+        '{"type": "error", "error": "x"}',
+    ],
+)
+def test_dispatch_survives_a_value_of_another_shape(line):
+    """An exception would end the reader thread, and with it the capture."""
+    state = StreamState(provider=OpenCodeProvider(), skill_detection_enabled=True)
+
+    _dispatch(line, state)
+
+    assert state.detected_skill is None
+
+
+_ECHOING_OPENCODE = """
+    import json, os, pathlib, sqlite3, sys
+
+    prompt = sys.stdin.read()
+    print(json.dumps({"type": "step_start", "sessionID": "s", "part": {}}))
+    path = pathlib.Path(os.environ["XDG_DATA_HOME"], "opencode", "opencode.db")
+    path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE message (id, session_id, time_created, data)")
+    conn.execute("CREATE TABLE part (id, message_id, session_id, time_created, data)")
+    conn.execute("INSERT INTO message VALUES ('m', 's', 1, '{\\"role\\": \\"assistant\\"}')")
+    text = {"type": "text", "text": json.dumps([sys.argv[1:], prompt])}
+    for number, part in enumerate([{"type": "step-start"}, text]):
+        row = (number, "m", "s", number, json.dumps(part))
+        conn.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?)", row)
+    conn.commit()
+"""
+
+
+def _invoke(tmp_path, prompt="hi", **provider_options):
+    cwd = tmp_path / "run" / "cwd"
+    cwd.mkdir(parents=True)
+    return OpenCodeProvider().invoke(
+        prompt=prompt,
+        model="",
+        cwd=cwd,
+        provider_options=provider_options,
+        stop_on_first_trigger=False,
+        timeout_seconds=30,
+    )
+
+
+def test_invoke_passes_prompt_and_extra_args_and_reads_the_childs_database(
+    fake_cli, tmp_path
+):
+    fake_cli("opencode", _ECHOING_OPENCODE)
+    prompt = '--help me with "this"\n'
+    options = OpenCodeProvider().task_options(
+        None, ProviderConfig(extra_args=["--variant", "high"]), "execute"
+    )
+
+    result = _invoke(
+        tmp_path,
+        prompt,
+        **options,
+        env_overrides={"XDG_DATA_HOME": str(tmp_path / "childs-own")},
+    )
+
+    argv, received = json.loads(result.trajectory[-1].content[0].text)
+    assert received == prompt
+    assert argv[-2:] == ["--variant", "high"]
+    assert not any("--help" in arg for arg in argv)
+
+
+@pytest.mark.parametrize(
+    ("data", "error", "retry_after"),
+    [
+        (
+            {
+                "message": "slow down",
+                "statusCode": 429,
+                "responseHeaders": {"retry-after": "7"},
+            },
+            RateLimitError,
+            7.0,
+        ),
+        ({"message": "overloaded", "statusCode": 529}, RateLimitError, None),
+        ({"message": "Rate limit reached for m"}, RateLimitError, None),
+        (
+            {"message": "Quota exceeded. Check your plan and billing details."},
+            RateLimitExhausted,
+            None,
+        ),
+        (
+            {
+                "message": "Too many requests",
+                "statusCode": 429,
+                "responseBody": '{"error": {"code": "insufficient_quota"}}',
+            },
+            RateLimitExhausted,
+            None,
+        ),
+        ({"message": "no such model", "statusCode": 404}, FrameworkError, None),
+        ("no such model", FrameworkError, None),
+    ],
+)
+def test_invoke_reports_what_opencode_gave_up_on(
+    fake_cli, tmp_path, data, error, retry_after
+):
+    event = {"type": "error", "error": {"name": "APIError", "data": data}}
+    fake_cli("opencode", f"print({json.dumps(event)!r})\nraise SystemExit(1)")
+
+    with pytest.raises(error) as exc_info:
+        _invoke(tmp_path)
+
+    assert exc_info.type is error
+    assert (data if isinstance(data, str) else data["message"]) in str(exc_info.value)
+    assert getattr(exc_info.value, "retry_after", None) == retry_after
