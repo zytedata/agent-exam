@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from .assertions.registry import call_check, get_check
+from .run_modes import is_reality_check
 from .schemas import AssertionResult, RunResult
 
 if TYPE_CHECKING:
@@ -89,6 +90,17 @@ class AttemptReport:
     verdict: Verdict
     assertions: list[AssertionOutcome]
     known_issue: str | None = None
+
+
+def exit_code(reports: list[AttemptReport], run_mode: str) -> int:
+    """What grading *reports* makes the command exit with: 1 when an attempt
+    failed that was supposed to pass.
+
+    A known issue is annotated precisely to land a failing check without
+    failing the run, and the verdicts of a reality check are informational.
+    """
+    gating = any(r.verdict in ("fail", "timeout", "error") for r in reports)
+    return int(gating and not is_reality_check(run_mode))
 
 
 def score_attempt(

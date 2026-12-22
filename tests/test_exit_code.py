@@ -1,0 +1,104 @@
+"""What `run` makes of its attempts: their verdicts, and the exit code that comes
+of those."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+
+from agent_exam.config import load_config
+from agent_exam.errors import ProviderTimeout
+from agent_exam.providers.dummy import DummyProvider
+from agent_exam.report import AttemptReport, exit_code
+from agent_exam.runner import RunRequest, run
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "run_mode", "expected"),
+    [
+        (["pass", "known_issue", "unexpected_pass"], "run", 0),
+        (["pass", "fail"], "run", 1),
+        (["timeout"], "run", 1),
+        (["error"], "run", 1),
+        (["fail", "timeout", "error"], "without-skill", 0),
+        (["fail"], "no-mcp", 0),
+        ([], "run", 0),
+    ],
+)
+def test_exit_code(verdicts, run_mode, expected):
+    reports = [AttemptReport("s", "t", 1, verdict, []) for verdict in verdicts]
+    assert exit_code(reports, run_mode) == expected
+
+
+def _run(root: Path, **request) -> tuple[int, dict, list]:
+    """The exit code of a run of `s::t`, its attempt.json and its verdict."""
+    evals = root / "evals"
+    exit_code = run(
+        load_config(root),
+        RunRequest(
+            specs=[("s", None)],
+            provider="dummy",
+            model="",
+            k=1,
+            n_parallel=1,
+            cleanup_tmp_root=True,
+            **{"without_skill": False, **request},
+        ),
+    )
+    [run_dir] = (evals / "runs").iterdir()
+    attempt = json.loads(
+        (run_dir / "artifacts" / "s" / "t" / "attempt-1" / "attempt.json").read_text()
+    )
+    verdicts = [
+        json.loads(path.read_text())["attempts"][0]["verdict"]
+        for path in (run_dir / "reports").iterdir()
+    ]
+    return exit_code, attempt, verdicts
+
+
+@pytest.fixture
+def root(tmp_path) -> Path:
+    tasks = tmp_path / "evals" / "suites" / "s" / "tasks"
+    tasks.mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[tool.agent-exam]\nevals_dir = "evals"\n')
+    (tmp_path / "evals" / "config.yaml").write_text(
+        "default_harness: dummy\nskills_dirs: []\n"
+    )
+    (tasks / "t.yaml").write_text(
+        "kind: execute\nprompt: x\nassertions:\n  - file_exists: a.txt\n"
+    )
+    return tmp_path
+
+
+def test_a_failure(root):
+    ran, attempt, verdicts = _run(root)
+    assert ran == 1
+    assert attempt["error_verdict"] is None
+    assert verdicts == ["fail"]
+
+
+def test_a_reality_check(root):
+    ran, _, verdicts = _run(root, no_skills=True)
+    assert ran == 0
+    assert verdicts == ["fail"]
+
+
+def test_a_timeout(root, monkeypatch):
+    (root / "evals" / "suites" / "s" / "tasks" / "t.yaml").write_text(
+        "kind: execute\nprompt: x\nassertions: []\n"
+    )
+    invoke = DummyProvider.invoke
+
+    def timed_out(self, **kwargs):
+        raise ProviderTimeout("too slow", invoke(self, **kwargs))
+
+    monkeypatch.setattr(DummyProvider, "invoke", timed_out)
+    ran, attempt, verdicts = _run(root)
+    assert ran == 1
+    assert attempt["error_verdict"] == "timeout"
+    assert verdicts == ["timeout"]

@@ -24,7 +24,7 @@ from .mcp import preflight as mcp_preflight
 from .pool import AttemptOutcome, PoolPlan, forget_mcp_staging, run_plan
 from .providers import get_provider
 from .providers.skill_staging import discover_skills
-from .report import AttemptReport, report_to_dict, score_attempt
+from .report import AttemptReport, exit_code, report_to_dict, score_attempt
 from .scoring_context import ScoringContext
 from .serde import write_json
 from .tasks import Task, expand_specs, load_specs, load_suite_config, select_by_tags
@@ -80,12 +80,6 @@ class RunRequest:
     def skills_withheld(self) -> bool:
         """True when skills are (partly or wholly) withheld from the harness."""
         return self.without_skill or self.no_skills
-
-    @property
-    def reality_check(self) -> bool:
-        """True when the run withholds something the suite is meant to have,
-        so its verdicts describe a counterfactual rather than a regression."""
-        return self.skills_withheld or self.no_mcp
 
 
 def _format_run_json(
@@ -608,16 +602,7 @@ def run(cfg: Config, req: RunRequest) -> int:
     _print_summary(paths)
     if rate_limit_hit:
         return 3
-    # Reality-check runs are informational — don't translate assertion
-    # failures into a non-zero exit code. Framework errors would have
-    # bubbled up before this point.
-    if req.reality_check:
-        return 0
-    # Known-issue outcomes don't gate the suite: the whole point of the
-    # annotation is to land a failing check without failing the run.
-    # Only a plain `fail` / `timeout` / `error` is suite-fatal.
-    non_gating = {"pass", "known_issue", "unexpected_pass"}
-    return 0 if all(a.verdict in non_gating for a in attempt_reports) else 1
+    return exit_code(attempt_reports, run_mode)
 
 
 def _score_outcome(

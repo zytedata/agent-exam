@@ -106,8 +106,9 @@ timestamp-based run ids:
         <suite>/<task>/attempt-1/
           trajectory.json         # normalized per-turn record
           cwd/                    # archived working tree the skill wrote
-          attempt.json            # harness, model, timestamps, metrics, and
-                                  # the raw transcript path
+          attempt.json            # harness, model, timestamps, metrics, the
+                                  # raw transcript path, and whether it ended
+                                  # in a timeout or an error
 
       reports/                    # how the run was graded. one file per report
         2026-04-23-1423.json      # initial report — every attempt
