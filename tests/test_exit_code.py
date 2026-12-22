@@ -83,6 +83,7 @@ def test_a_failure(root, monkeypatch):
     ran, rescored, attempt, verdicts = _run_and_rescore(root, monkeypatch)
     assert (ran, rescored) == (1, 1)
     assert attempt["error_verdict"] is None
+    assert attempt["prompt"] == "x"
     assert verdicts == ["fail", "fail"]
 
 

@@ -471,6 +471,7 @@ def _execute_attempt(
                 "finished_at": attempt_finished,
                 "raw_transcript_path": str(raw_path) if raw_path else None,
                 "error_verdict": error_verdict,
+                "prompt": task.prompt,
                 "metrics": to_json_dict(run_result.metrics),
                 # Names this attempt attached, against the connection status
                 # the harness announced for them.

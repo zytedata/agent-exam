@@ -114,7 +114,8 @@ def _rescore_attempt(
         verdict = _error_verdict(attempt_json, initial)
         if verdict is None:
             run_result = _archived_result(data, key, attempt_json)
-            task = _load_current_task(evals_dir, suite, task_name, run_result)
+            prompts = _prompts_sent(attempt_json, run_result)
+            task = _load_current_task(evals_dir, suite, task_name, prompts)
             if task is None:
                 click.echo(
                     f"skipped {label}: its prompt is no longer in the task file",
@@ -177,10 +178,21 @@ def _archived_result(
     )
 
 
+def _prompts_sent(attempt_json: dict, run_result: RunResult) -> list[str]:
+    """What the attempt may have been asked.
+
+    Older archives only have the prompt as the harness recorded it, among the
+    other messages of the user, and a harness may have expanded it.
+    """
+    if "prompt" in attempt_json:
+        return [attempt_json["prompt"].strip()]
+    return user_messages(run_result.trajectory)
+
+
 def _load_current_task(
-    evals_dir: Path, suite: str, task_name: str, run_result: RunResult
+    evals_dir: Path, suite: str, task_name: str, prompts: list[str]
 ) -> Task | None:
-    """Find the current definition of the task *run_result* is an attempt at.
+    """Find the current definition of the task that was sent one of *prompts*.
 
     For `kind: execute` the YAML stem equals the task name. For `kind: trigger`
     each YAML expands into cases named `<stem>-<index>`. Editing its lists
@@ -197,9 +209,8 @@ def _load_current_task(
     if m:
         base = tasks_dir / f"{m.group(1)}.yaml"
         if base.exists():
-            sent = user_messages(run_result.trajectory)
             for t in load_task(base, suite):
-                if t.prompt.strip() in sent:
+                if t.prompt.strip() in prompts:
                     return replace(t, name=task_name)
             return None
     raise UsageError(

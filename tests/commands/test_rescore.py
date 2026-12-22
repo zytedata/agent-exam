@@ -218,6 +218,24 @@ def test_a_trigger_case_is_found_by_its_prompt(evals, monkeypatch, capsys):
     assert len(list(run.reports_dir.iterdir())) == reports
 
 
+def test_a_trigger_case_is_found_though_the_harness_expanded_its_prompt(
+    evals, monkeypatch
+):
+    _write_trigger(evals, ["/skill:demo now"], ["Do not fire."])
+    write_run(evals, RUN)
+    write_attempt(
+        evals,
+        RUN,
+        "trigger-0",
+        prompt='<skill name="demo">...</skill> now',
+        sent_prompt="/skill:demo now",
+    )
+    _stub_judge(monkeypatch, {})
+
+    rescore.run(evals, RUN)
+    assert list(_rescored(evals)) == [("trigger-0", 1)]
+
+
 # The last one has a file of that name, but one with the cases `trigger-<index>`.
 @pytest.mark.parametrize("task", ["ghost", "ghost-1", "trigger"])
 def test_rescore_errors_cleanly_when_yaml_missing(evals, monkeypatch, task):

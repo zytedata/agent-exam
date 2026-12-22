@@ -60,11 +60,18 @@ def write_attempt(
     wall: float = 10.0,
     ctx: int = 1000,
     prompt: str = "do the thing",
+    sent_prompt: str | None = None,
     output: str = "Done.",
     tool_calls: tuple[dict, ...] = (),
     **extra: Any,
 ) -> Path:
-    """The archive of one attempt; *extra* goes into its attempt.json."""
+    """The archive of one attempt; *extra* goes into its attempt.json.
+
+    *prompt* is what the harness recorded. An archive from before attempt.json
+    had the prompt is the default, for one that has it pass `sent_prompt`.
+    """
+    if sent_prompt is not None:
+        extra["prompt"] = sent_prompt
     paths = RunPaths(evals_dir, run_id)
     write_json(
         paths.attempt_json(suite, task, attempt),
