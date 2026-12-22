@@ -387,6 +387,6 @@ def test_copilot_allowlist_makes_each_server_available(cfg, tmp_path):
 
     tools = "view,files,remote,skill,report_intent"
     assert cmd[cmd.index("--available-tools") + 1] == tools
-    assert [
-        cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--allow-tool"
-    ] == tools.split(",")
+    assert "--allow-all-tools" in cmd
+    # It takes kinds of permission, which names of tools don't match.
+    assert "--allow-tool" not in cmd

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -26,9 +27,9 @@ def _no_personal_servers(monkeypatch):
     )
 
 
-def _invoke(cwd, timeout_seconds=30):
+def _invoke(cwd, prompt="hi", timeout_seconds=30):
     return CopilotCliProvider().invoke(
-        prompt="hi",
+        prompt=prompt,
         model="",
         cwd=cwd,
         provider_options={},
@@ -42,6 +43,26 @@ def cwd(tmp_path):
     cwd = tmp_path / "attempt"
     cwd.mkdir()
     return cwd
+
+
+def test_the_prompt_goes_over_stdin(fake_cli, cwd):
+    """A judge prompt can be longer than a command line may be."""
+    fake_cli(
+        "copilot",
+        """
+        import json, sys
+        with open("seen.json", "w") as fh:
+            json.dump({"argv": sys.argv[1:], "stdin": sys.stdin.read()}, fh)
+        """,
+    )
+    prompt = "x" * 200_000
+    result = _invoke(cwd, prompt)
+    seen = json.loads((cwd / "seen.json").read_text())
+    assert seen["stdin"] == prompt
+    # With this option Copilot CLI ignores its stdin.
+    assert "-p" not in seen["argv"]
+    assert prompt not in seen["argv"]
+    assert result.trajectory[0].content[0].text == prompt
 
 
 def test_a_timeout_keeps_what_was_done(fake_cli, cwd):

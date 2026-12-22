@@ -569,15 +569,21 @@ cover subagent spawning and waiting.
     copilot_cli:
       allowed_tools:
         - bash
-        - write
+        - view
+        - create
+        - edit
 
 ``allowed_tools``
-    Exact tool names passed to ``--available-tools`` and ``--allow-tool``. Only
-    those tools, plus ``skill`` and ``report_intent``, are visible to the model
-    — anything else is hidden entirely, with no prompt and no hang. When the
-    list is absent the harness passes ``--allow-all-tools``, so headless runs
-    never block on permission prompts.
+    Exact tool names passed to ``--available-tools``. Only those tools, plus
+    ``skill`` and ``report_intent``, are visible to the model — anything else is
+    hidden entirely, with no prompt and no hang. The harness always passes
+    ``--allow-all-tools``, so every visible tool may be used: a headless run has
+    nobody to ask for permission.
 
-Copilot CLI tool names are lowercase plain identifiers (``bash``, ``read``,
-``write``, ``web_search``, …) — no glob patterns and no parenthesised
-sub-commands like Claude Code's ``Bash(curl*)``.
+Copilot CLI tool names are lowercase plain identifiers — no glob patterns and no
+parenthesised sub-commands like Claude Code's ``Bash(curl*)``. See the `tool
+availability values
+<https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#tool-availability-values>`_
+in its documentation. Some models use ``apply_patch`` instead of ``create`` and
+``edit``. ``shell``, ``read`` and ``write`` are kinds of permission rather than
+names of tools, and do not work here.

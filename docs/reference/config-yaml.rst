@@ -204,7 +204,7 @@ sandbox. Two things worth knowing:
 ---------------
 
 No harness-specific fields beyond the common ones; the per-task
-``allowed_tools`` is the knob that matters. Three things worth knowing:
+``allowed_tools`` is the knob that matters. Four things worth knowing:
 
 - Model names use dots (``claude-opus-5.5``), not hyphens.
 - ``cost_usd`` is always null, displayed as ``?``, because Copilot CLI does not
@@ -212,6 +212,11 @@ No harness-specific fields beyond the common ones; the per-task
   ``metrics.raw["premium_requests"]`` holds the number of premium LLM requests
   the session consumed.
 - Skills are staged for walk-up discovery, so no plugin manifest is required.
+- Your personal skills load into every run. The runner and ``doctor`` warn when
+  one clashes with a staged skill, looking in :file:`~/.copilot/skills`,
+  :file:`~/.agents/skills`, installed plugins and ``COPILOT_SKILLS_DIRS``. With
+  ``COPILOT_HOME`` set, that directory stands for :file:`~/.copilot`, and
+  :file:`~/.agents/skills` is not used.
 
 .. _judge-config:
 
