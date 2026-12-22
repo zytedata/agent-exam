@@ -21,6 +21,7 @@ from ._models import (
 )
 from ._validate import (
     load_yaml_mapping,
+    reject_misnamed,
     reject_unknown_keys,
     require_str,
     require_str_list,
@@ -430,16 +431,10 @@ def list_suites(evals_dir: Path) -> list[str]:
     )
 
 
-def _reject_misnamed(path: Path, name: str) -> None:
-    """Raise UsageError if *path*, which nothing would read, exists."""
-    if path.exists():
-        raise UsageError(f"{path}: rename it to {name}, or it is not read")
-
-
 def _task_files(evals_dir: Path, suite: str) -> list[Path]:
     tasks_dir = evals_dir / "suites" / suite / "tasks"
     for path in sorted(tasks_dir.glob("*.yml")):
-        _reject_misnamed(path, f"{path.stem}.yaml")
+        reject_misnamed(path, f"{path.stem}.yaml")
     return sorted(tasks_dir.glob("*.yaml"))
 
 
@@ -457,7 +452,7 @@ def load_suite_config(evals_dir: Path, suite: str) -> SuiteConfig:
         available = ", ".join(suites) or "(none)"
         raise UsageError(f"no suite {suite!r}; available: {available}")
     config_path = evals_dir / "suites" / suite / "suite.yml"
-    _reject_misnamed(config_path.with_suffix(".yaml"), config_path.name)
+    reject_misnamed(config_path.with_suffix(".yaml"), config_path.name)
     if not config_path.exists():
         return SuiteConfig()
     raw = load_yaml_mapping(config_path, "suite config")

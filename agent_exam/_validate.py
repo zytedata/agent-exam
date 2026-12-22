@@ -5,7 +5,8 @@ task loader (`tasks.py`) and the assertion validators (`assertions/*`).
 Each raises `UsageError` with a uniform message so callers don't
 hand-roll — and drift — their own.
 
-`load_yaml_mapping` reads the files those apply to.
+`load_yaml_mapping` reads the files those apply to, and `reject_misnamed`
+finds the ones that nothing would read.
 
 Deliberately not a schema DSL: the genuinely per-field logic (cross-field
 rules like `tool_count`'s min/max, shorthand forms, the str-or-dict judge
@@ -36,6 +37,12 @@ def load_yaml_mapping(path: Path, noun: str) -> dict:
     if not isinstance(raw, dict):
         raise UsageError(f"{path}: {noun} must be a YAML mapping")
     return raw
+
+
+def reject_misnamed(path: Path, name: str) -> None:
+    """Raise UsageError if *path*, which nothing would read, exists."""
+    if path.exists():
+        raise UsageError(f"{path}: rename it to {name}, or it is not read")
 
 
 def reject_unknown_keys(

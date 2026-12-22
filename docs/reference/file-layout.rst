@@ -51,9 +51,9 @@ block:
       claude_code:
         default_model: claude-opus-5-5
 
-Task files end in :file:`.yaml`. :file:`tasks/*.yml` and :file:`suite.yaml` are
-rejected rather than ignored, and so are two files that make a task of the same
-name: :file:`trigger-0.yaml` and the first case of :file:`trigger.yaml`.
+Task files end in :file:`.yaml`. :file:`tasks/*.yml`, :file:`suite.yaml` and
+:file:`config.yml` are rejected rather than ignored, and so are two files that
+make a task of the same name: :file:`trigger-0.yaml` and the first case of :file:`trigger.yaml`.
 
 Suites and fixtures are committed. **All fixtures live in version control** —
 evals have to be reproducible across machines and team members, so fixtures

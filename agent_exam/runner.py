@@ -667,10 +667,6 @@ def run(cfg: Config, req: RunRequest) -> int:
                 _print_summary(paths, progress, stopped_by)
             else:
                 shutil.rmtree(paths.run_dir)
-    if any(report.verdict == "error" for report in progress.reports):
-        # Also in a reality check: its verdicts are informational, but an
-        # attempt that broke down informs of nothing.
-        return 1
     return exit_code(progress.reports, req.run_mode)
 
 

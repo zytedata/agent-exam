@@ -97,10 +97,11 @@ def exit_code(reports: list[AttemptReport], run_mode: str) -> int:
     failed that was supposed to pass.
 
     A known issue is annotated precisely to land a failing check without
-    failing the run, and the verdicts of a reality check are informational.
+    failing the run. The verdicts of a reality check are informational, but an
+    attempt that broke down informs of nothing.
     """
-    gating = any(r.verdict in ("fail", "timeout", "error") for r in reports)
-    return int(gating and not is_reality_check(run_mode))
+    gating = {"error"} if is_reality_check(run_mode) else {"fail", "timeout", "error"}
+    return int(any(r.verdict in gating for r in reports))
 
 
 def score_attempt(

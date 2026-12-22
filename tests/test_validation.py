@@ -300,6 +300,9 @@ def test_broken_yaml_is_a_usage_error(tmp_path):
     (evals / "config.yaml").write_text("- a list\n")
     with pytest.raises(UsageError, match="config must be a YAML mapping"):
         load_config(root)
+    (evals / "config.yaml").rename(evals / "config.yml")
+    with pytest.raises(UsageError, match=r"config\.yml: rename it to config\.yaml"):
+        load_config(root)
 
 
 @pytest.mark.parametrize(
@@ -713,9 +716,7 @@ def test_validate_catches_bad_suite_yml(tmp_path):
         "evaluated_skils: [skill-a]\n"  # typo
     )
     results = validate_suite(load_config(root), "skill-a")
-    suite_yml = [r for r in results if "suite.yml" in r.name]
-    assert suite_yml
-    assert suite_yml[0].status == "FAIL"
+    assert [(r.name, r.status) for r in results] == [("skill-a: suite.yml", "FAIL")]
 
 
 # --- skills_dirs default ----------------------------------------------------

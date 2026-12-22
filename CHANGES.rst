@@ -39,6 +39,13 @@ All harnesses
 -   ``--without-skill`` is refused if there is no skill to withhold, and so is
     any run with a directory in ``skills_dirs`` that does not exist.
 
+-   A run that fails to start no longer leaves a directory behind, which
+    ``latest`` then referred to.
+
+-   Trigger cases for MCP tools no longer share a working directory, and
+    ``PWD`` and ``OLDPWD`` no longer tell agents where ``agent-exam`` was
+    started.
+
 -   Symlinks that an agent makes within its working directory are archived.
 
 Configuration
@@ -53,19 +60,22 @@ Configuration
 
     -   a concurrency group of less than 1, and ``-k`` with less than 1,
 
-    -   files named :file:`tasks/*.yml` or :file:`suite.yaml`, which are not
-        read,
+    -   files named :file:`tasks/*.yml`, :file:`suite.yaml` or
+        :file:`config.yml`, which are not read,
 
     -   two files that make a task of the same name,
 
     -   invalid YAML or TOML.
 
+-   ``default_model`` can be an alias from ``model_aliases``.
+
 -   ``known_issue`` works in trigger files, as documented.
 
 -   Booleans in ``setup.env`` reach the agent as ``true`` and ``false``.
 
--   Running ``*::<task>`` includes tasks that their tags exclude by default, as
-    naming the suite does.
+-   ``*`` leaves out the tasks that their tags exclude by default also when
+    there is a single suite, and ``*::<task>`` includes them, as naming a task
+    does.
 
 MCP servers
 -----------

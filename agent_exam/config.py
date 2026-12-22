@@ -22,7 +22,12 @@ from pydantic import (
 )
 
 from ._models import _StrictModel, render_validation_error
-from ._validate import load_yaml_mapping, reject_unknown_keys, require_str
+from ._validate import (
+    load_yaml_mapping,
+    reject_misnamed,
+    reject_unknown_keys,
+    require_str,
+)
 from .errors import UsageError
 
 DEFAULT_EVALS_DIR = "evals"
@@ -322,6 +327,7 @@ def _read_pyproject_section(project_root: Path) -> dict:
 
 def _read_evals_yaml(evals_dir: Path, name: str) -> dict:
     cfg_path = evals_dir / name
+    reject_misnamed(cfg_path.with_suffix(".yml"), name)
     return load_yaml_mapping(cfg_path, "config") if cfg_path.exists() else {}
 
 
