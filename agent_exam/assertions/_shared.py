@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, ClassVar
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Annotated, ClassVar
 
-from pydantic import Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from .._models import _ScalarShorthandModel, _StrictModel
 from ..judge import (
@@ -26,6 +33,19 @@ if TYPE_CHECKING:
 
     from ..schemas import RunResult, ToolCallBlock, Turn
     from ..scoring_context import ScoringContext
+
+
+def _inside_cwd(path: str) -> str:
+    pure = PurePath(path)
+    if not pure.parts:
+        raise ValueError("must name a file")
+    if pure.anchor or ".." in pure.parts:
+        raise ValueError("must be relative to the attempt's working directory")
+    return path
+
+
+CwdPath = Annotated[str, AfterValidator(_inside_cwd)]
+"""Path of a file in the attempt's working directory, relative to it."""
 
 
 class JudgeConfigBase(_ScalarShorthandModel):
@@ -110,7 +130,7 @@ class ArgumentMatcher(_StrictModel):
     value that is not a literal: `{equals_file: <path>}` or
     `{matches: <regex>}`."""
 
-    equals_file: str | None = None
+    equals_file: CwdPath | None = None
     matches: str | None = None
 
     @model_validator(mode="after")
@@ -196,7 +216,10 @@ class McpToolConfig(_ScalarShorthandModel):
             elif isinstance(expected, str):
                 if not isinstance(actual, str) or actual.strip() != expected.strip():
                     out.append(f"{key} is {_shown(actual)!r}, expected {expected!r}")
-            elif actual != expected:
+            # Not `!=` alone, to which True and 1 are the same.
+            elif actual != expected or isinstance(actual, bool) != isinstance(
+                expected, bool
+            ):
                 out.append(f"{key} is {_shown(actual)!r}, expected {expected!r}")
         return out
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fixtures.canned_run_result import assistant_turn, run_result, tool_call
 
 from agent_exam.assertions import mcp_tool_called
@@ -64,6 +65,21 @@ def test_non_string_where_a_string_is_expected(cwd):
     )
     assert not r.pass_
     assert "type is 3, expected 'product'" in r.reason
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "same"),
+    [
+        (1, True, False),
+        (True, 1, False),
+        (0, False, False),
+        (True, True, True),
+        (1, 1.0, True),
+    ],
+)
+def test_a_number_is_no_boolean(cwd, expected, actual, same):
+    cfg = _cfg(arguments={"n": expected})
+    assert mcp_tool_called.check(cfg, _run({"n": actual}), cwd).pass_ is same
 
 
 def test_equals_file(cwd):

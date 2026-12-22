@@ -63,8 +63,9 @@ Execute-task fields
 ``prompt`` (required)
     The natural-language prompt sent to the agent as the first user turn.
 
-``assertions`` (required)
-    The checks that grade the attempt. Each entry is one of the
+``assertions``
+    The checks that grade the attempt; without any, it passes unless it times
+    out or breaks down. Each entry is one of the
     :ref:`assertion types <assertion-types>`, optionally carrying
     :ref:`meta-fields <assertion-meta-fields>`.
 
@@ -207,7 +208,7 @@ Checks that a file exists in the attempt's working directory.
         path: dist/notes.md
 
 ``path``
-    Path relative to the attempt's working directory.
+    Path relative to the attempt's working directory, which it cannot leave.
 
 ``file_contains``
 -----------------
@@ -222,7 +223,7 @@ Checks that a file contains a substring, or matches a regular expression.
         regex: true
 
 ``path`` (required)
-    Path relative to the attempt's working directory.
+    Path relative to the attempt's working directory, which it cannot leave.
 
 ``pattern`` (required)
     Substring, or regular expression, to look for.

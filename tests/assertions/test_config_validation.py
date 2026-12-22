@@ -18,6 +18,7 @@ from agent_exam.errors import UsageError
 _VALID = [
     ("file_exists", "out/x.py"),
     ("file_exists", {"path": "out/x.py"}),
+    ("file_exists", "out/..x/.y"),
     ("file_contains", {"path": "a.py", "pattern": "x"}),
     ("file_contains", {"path": "a.py", "pattern": "x", "regex": True}),
     ("tool_called", "Bash"),
@@ -57,6 +58,11 @@ _INVALID = [
     ("file_exists", 42, "valid string"),
     ("file_exists", {}, "Field required"),
     ("file_exists", {"path": "x", "typo": "y"}, "Extra inputs are not permitted"),
+    ("file_exists", "", "must name a file"),
+    ("file_exists", "/etc/hosts", "relative to the attempt's working directory"),
+    ("file_exists", "../x.py", "relative to the attempt's working directory"),
+    ("file_contains", {"path": "out/../../x", "pattern": "x"}, "relative to"),
+    ("file_contains", {"path": "a.py", "pattern": ""}, "at least 1 character"),
     ("file_contains", "scalar", "valid dictionary"),
     ("file_contains", {"path": "a.py"}, "pattern"),
     ("tool_called", 1, "valid string"),
@@ -82,6 +88,16 @@ _INVALID = [
         "mcp_tool_called",
         {"tool": "x", "arguments": {"a": {"equals_file": "f", "matches": "m"}}},
         "exactly one",
+    ),
+    (
+        "mcp_tool_called",
+        {"tool": "x", "arguments": {"a": {"equals_file": ""}}},
+        "must name a file",
+    ),
+    (
+        "mcp_tool_called",
+        {"tool": "x", "arguments": {"a": {"equals_file": "/etc/hosts"}}},
+        "relative to",
     ),
     (
         "mcp_tool_called",
