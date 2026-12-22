@@ -341,19 +341,6 @@ def test_login_refreshed_in_a_staged_home_is_the_developers_own(
     assert (home / ".env").read_text() == "A=b"
 
 
-def test_login_is_copied_where_it_cannot_be_linked(
-    monkeypatch, developer_home, tmp_path
-):
-    def no_privilege(self, target):
-        raise OSError("symlinks need a privilege")
-
-    monkeypatch.setattr(Path, "symlink_to", no_privilege)
-
-    home = _stage_codex_home(tmp_path)
-
-    assert (home / "auth.json").read_text() == "{}"
-
-
 def test_prompt_reaches_codex_verbatim(fake_cli, developer_home, tmp_path):
     fake_cli("codex", _FAKE_CODEX)
     prompt = '--verbose mode:\n"quoted" \u20ac\n'

@@ -25,6 +25,7 @@ from ...mcp import resolve_servers
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
+from ..credentials import link_into
 from ..harness_run import raw_stream_path, run_harness, timeout_error
 from .hermetic_skills import stage_skills_into
 from .paths import codex_home
@@ -433,22 +434,8 @@ def _stage_codex_home(
     for name in ("auth.json", ".env"):
         source = codex_home(env) / name
         if source.is_file():
-            _link(source.resolve(), home / name)
+            link_into(source, home / name)
     return home
-
-
-def _link(source: Path, target: Path) -> None:
-    """Symlink *target* to *source*, or copy it where symlinks need a
-    privilege, as on Windows.
-
-    A link rather than a copy because refreshing a login replaces its refresh
-    token: written to a copy, that would log the developer out. Codex writes
-    through the link.
-    """
-    try:
-        target.symlink_to(source)
-    except OSError:
-        shutil.copy2(source, target)
 
 
 def _read_config(home: str) -> str:
