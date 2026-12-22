@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import secrets
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -13,15 +15,21 @@ import urllib.request
 import webbrowser
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 import click
 
 from .config import McpHttpServer
+from .env_refs import expand_env_refs
 from .errors import UsageError
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover -- Windows
+    fcntl = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from .config import Config
 
@@ -76,19 +84,50 @@ def _store_path() -> Path:
 
 
 def _load_store() -> dict[str, dict]:
+    path = _store_path()
     try:
-        return json.loads(_store_path().read_text())
-    except (OSError, ValueError):
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read the MCP logins in {path}: {exc}") from exc
+    if not isinstance(store, dict):
+        raise UsageError(f"cannot read the MCP logins in {path}: not a JSON object")
+    return store
+
+
+@contextlib.contextmanager
+def _locked_store() -> Iterator[None]:
+    """Keep other processes from updating the store meanwhile."""
+    path = _store_path().with_suffix(".lock")
+    lock: contextlib.AbstractContextManager[IO | None]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = path.open("a")
+    except OSError:
+        # In a read-only directory nobody can update it.
+        lock = contextlib.nullcontext()
+    with lock as fh:
+        if fcntl is not None and fh is not None:
+            # Released as the file is closed.
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
 
 
 def _save_login(url: str, entry: dict) -> None:
+    """Store *entry* for *url*. The caller holds `_locked_store`."""
     path = _store_path()
-    store = _load_store()
-    store[url] = entry
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(store, indent=1))
-    path.chmod(0o600)
+    store = {**_load_store(), url: entry}
+    # Written in full before it takes the place of the current one, by a file
+    # that nobody else could read at any point.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, indent=1)
+        Path(tmp).replace(path)
+    except BaseException:
+        Path(tmp).unlink()
+        raise
 
 
 def has_login(url: str) -> bool:
@@ -110,6 +149,13 @@ def refresh_login(url: str, name: str, where: str) -> tuple[str, int | None]:
     *url*, and its lifetime, rotating the stored refresh token when the
     server issues one.
     """
+    # Held for the request as well: a rotated refresh token is spent, and a
+    # server that sees one again revokes the login.
+    with _locked_store():
+        return _refresh_stored_login(url, name, where)
+
+
+def _refresh_stored_login(url: str, name: str, where: str) -> tuple[str, int | None]:
     hint = f"run `agent-exam mcp login {name}`"
     entry = _load_store().get(url)
     if entry is None:
@@ -234,19 +280,26 @@ def login(
             f"{where}: login needs an http or sse server whose oauth block has no "
             "client_secret"
         )
+    client_id, scope = (
+        value and expand_env_refs(value, f"{where}.{key}", cfg.project_root)
+        for key, value in (
+            ("client_id", server.oauth.client_id),
+            ("scope", server.oauth.scope),
+        )
+    )
     resource = _resource_metadata(server.url)
     issuer = (
         resource.get("authorization_servers") or [_origin_and_path(server.url)[0]]
     )[0]
     metadata = _auth_server_metadata(issuer, where)
-    scope = server.oauth.scope or " ".join(resource.get("scopes_supported") or ())
+    scope = scope or " ".join(resource.get("scopes_supported") or ())
 
     callback = http.server.HTTPServer(("localhost", 0), _Callback)
     callback.params = None  # type: ignore[attr-defined]
     callback.timeout = timeout
     redirect_uri = f"http://localhost:{callback.server_address[1]}/callback"
     with callback:
-        client_id, client_secret = server.oauth.client_id, None
+        client_secret = None
         if client_id is None:
             client_id, client_secret = _register_client(
                 metadata, issuer, redirect_uri, scope, where
@@ -307,5 +360,6 @@ def login(
     }
     if client_secret:
         entry["client_secret"] = client_secret
-    _save_login(server.url, entry)
+    with _locked_store():
+        _save_login(server.url, entry)
     click.echo(f"Logged in to {name}; login stored in {_store_path()}")
