@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..credentials import link_into
+
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
@@ -43,34 +45,16 @@ def staged_agent_dir(source: Path, mcp_config: Path | None = None) -> Iterator[P
     try:
         for name in _SHARED_ENTRIES:
             if (source / name).exists():
-                _link(source / name, staged / name)
+                link_into(source / name, staged / name)
         (staged / "settings.json").write_text(
             json.dumps(_default_model_settings(source / "settings.json")),
             encoding="utf-8",
         )
         if mcp_config is not None:
-            _link(mcp_config, staged / "mcp.json")
+            link_into(mcp_config, staged / "mcp.json")
         yield staged
     finally:
         shutil.rmtree(staged, ignore_errors=True)
-
-
-def _link(source: Path, target: Path) -> None:
-    """Symlink *target* to *source*, or copy it where symlinks need a
-    privilege, as on Windows.
-
-    A link rather than a copy because refreshing an OAuth login rotates its
-    refresh token: done on a copy, that would log the developer out. pi locks
-    and rewrites the file a link points to.
-    """
-    source = source.resolve()
-    try:
-        target.symlink_to(source, target_is_directory=source.is_dir())
-    except OSError:
-        if source.is_dir():
-            shutil.copytree(source, target)
-        else:
-            shutil.copy2(source, target)
 
 
 def _default_model_settings(path: Path) -> dict:
