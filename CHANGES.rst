@@ -2,6 +2,125 @@
 Changes
 =======
 
+0.3.1 (unreleased)
+==================
+
+Some fixes change how runs are graded: an eval that passed because of a bug may
+now fail, and token, context and cost numbers may differ from those of earlier
+runs.
+
+All harnesses
+-------------
+
+-   Processes an agent leaves in the background are stopped along with it, and
+    an agent stops if ``agent-exam`` itself dies.
+
+-   Agents no longer read the standard input of ``agent-exam``, and all of them
+    get their prompt through their own, so that long prompts and prompts that
+    start with a dash work.
+
+-   A used-up plan ends the run with exit code 3 on Codex CLI and OpenCode too,
+    and rate limits are retried on every harness.
+
+Grading and reports
+-------------------
+
+-   ``rescore`` keeps timeouts and errors instead of grading what is left of
+    those attempts, reports attempts it cannot grade as errors, and has the exit
+    codes of ``run``.
+
+-   ``runs``, ``show``, ``history`` and ``diff`` use the newest verdict of each
+    attempt, that is, the rescored one if there is one.
+
+-   ``history <suite>::<task>`` covers all attempts of a task, with medians and
+    ranges. Its change column only compares runs of the same mode, harness and
+    model.
+
+-   ``diff`` warns when the runs differ in harness or model, and lists the
+    attempts that only one of them has.
+
+-   ``latest`` and ``prev`` skip runs that did not get to writing
+    :file:`run.json`.
+
+-   The judge cache takes the whole prompt, the harness and the model into
+    account. Verdicts cached by earlier versions are not reused.
+
+-   A judge that answers nothing is an error, not a failed criterion. Verdicts
+    in bold or italics are understood, and only count at the start of a line.
+
+-   ``judge.include_trajectory`` now takes effect, and ``judge.pass_on`` ignores
+    case.
+
+-   Paths in assertions must be inside the working directory of the attempt:
+    absolute paths and ``..`` are rejected. ``file_contains`` requires a
+    non-empty pattern, and an expected ``1`` no longer matches ``true``.
+
+-   ``doctor`` checks the configured judge, and fails if it does not reply.
+
+-   ``show`` exits with status 2 if the run does not have the given suite.
+
+Claude Code
+-----------
+
+-   Negative trigger cases no longer pass as soon as the agent reads a file.
+
+-   Nested subagents, and those that did not finish, are part of the trajectory.
+
+-   ``no_permission_errors`` recognizes more kinds of denial.
+
+-   ``CLAUDE_CONFIG_DIR`` is supported.
+
+-   Removed a warning about blocked plugins at the start of a run. Runs do not
+    load the plugins of the developer; ``doctor`` still reports them.
+
+Codex CLI
+---------
+
+-   ``prefix_rules`` now take effect. They were ignored, including the
+    ``forbidden`` ones.
+
+-   Calls that were refused or that failed are no longer reported as successful,
+    so ``no_permission_errors`` can fail where it used to pass.
+
+-   Skills are detected when the agent reads them as part of a longer command.
+
+-   Context size is that of the largest model call, not the sum of all of them.
+
+-   Refreshing the login during a run with MCP servers no longer risks logging
+    the developer out.
+
+-   Judges run in a read-only sandbox, without network access or web search.
+
+Copilot CLI
+-----------
+
+-   Positive trigger cases fail if another skill fires first.
+
+-   Timeouts keep what the agent did until then, and errors keep their text.
+
+-   Tools in ``allowed_tools`` are allowed in full.
+
+-   Fixed the count of premium requests.
+
+-   More directories are searched for personal skills that clash with the staged
+    ones.
+
+OpenCode
+--------
+
+-   A run whose session cannot be read is an error, instead of one with an empty
+    trajectory.
+
+-   ``OPENCODE_DB`` is supported. ``OPENCODE_DATA_DIR``, which OpenCode itself
+    does not know, is no longer read.
+
+-   ``extra_args`` are passed on.
+
+-   Skills used by subagents, as well as nested and resumed subagents, are part
+    of the trajectory.
+
+-   MCP servers that do not connect are detected with OpenCode 1.17.
+
 0.3.0 (2026-10-20)
 ==================
 
