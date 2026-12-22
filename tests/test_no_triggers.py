@@ -20,12 +20,14 @@ from agent_exam.runner import RunRequest, run
 def _project(root, *, suite: str, trigger_only: bool = False):
     (root / "evals" / "suites" / suite / "tasks").mkdir(parents=True)
     (root / "evals" / "fixtures").mkdir(parents=True)
+    (root / "skills" / suite).mkdir(parents=True)
+    (root / "skills" / suite / "SKILL.md").write_text(f"# {suite}")
     (root / "pyproject.toml").write_text('[tool.agent-exam]\nevals_dir = "evals"\n')
     (root / "evals" / "config.yaml").write_text(
         dedent(
             """\
             default_harness: dummy
-            skills_dirs: []
+            skills_dirs: [./skills]
             providers:
               dummy:
                 judge_model: haiku

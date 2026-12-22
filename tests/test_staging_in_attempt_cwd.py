@@ -12,7 +12,11 @@ import json
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 from agent_exam.config import load_config
+from agent_exam.errors import RateLimitError
+from agent_exam.providers.dummy import DummyProvider
 from agent_exam.runner import RunRequest, run
 
 
@@ -79,9 +83,7 @@ def test_skills_staged_in_attempt_cwd(tmp_path):
     assert tmp_root.exists()
 
     # Find the runtime cwd that was created inside tmp_root.
-    runtime_cwds = [
-        d for d in tmp_root.iterdir() if d.is_dir() and d.name != "triggers"
-    ]
+    runtime_cwds = [d for d in tmp_root.iterdir() if d.is_dir()]
     assert len(runtime_cwds) == 1
     runtime_cwd = runtime_cwds[0]
 
@@ -98,8 +100,7 @@ def test_skills_staged_in_attempt_cwd(tmp_path):
 
 def test_trigger_with_fixture_gets_per_attempt_cwd(tmp_path):
     """A trigger with `setup.fixture:` is staged like an execute task:
-    per-attempt uuid cwd with the fixture contents copied in. No shared
-    `triggers/` dir."""
+    per-attempt uuid cwd with the fixture contents copied in."""
     root = _setup_project(tmp_path)
     # Add a fixture and a negative-only trigger that references it.
     (root / "evals" / "fixtures" / "trig-fix").mkdir()
@@ -137,8 +138,6 @@ def test_trigger_with_fixture_gets_per_attempt_cwd(tmp_path):
         json.loads((runs[0] / "run.json").read_text())["config"]["tmp_root"]
     )
 
-    # Fixtured triggers must NOT use the shared `triggers/` cwd.
-    assert not (tmp_root / "triggers").exists()
     # Each attempt gets its own uuid cwd with the fixture marker.
     runtime_cwds = [d for d in tmp_root.iterdir() if d.is_dir()]
     assert len(runtime_cwds) == 2
@@ -176,9 +175,7 @@ def test_without_skill_excludes_from_attempt_cwd(tmp_path):
     tmp_root = Path(run_json["config"]["tmp_root"])
     assert tmp_root.exists()
 
-    runtime_cwds = [
-        d for d in tmp_root.iterdir() if d.is_dir() and d.name != "triggers"
-    ]
+    runtime_cwds = [d for d in tmp_root.iterdir() if d.is_dir()]
     assert len(runtime_cwds) == 1
     runtime_cwd = runtime_cwds[0]
 
@@ -223,9 +220,85 @@ def test_no_skills_stages_nothing_in_attempt_cwd(tmp_path):
     assert run_json["config"]["skills_excluded"] == ["skill-a", "skill-b"]
 
     tmp_root = Path(run_json["config"]["tmp_root"])
-    runtime_cwds = [
-        d for d in tmp_root.iterdir() if d.is_dir() and d.name != "triggers"
-    ]
+    runtime_cwds = [d for d in tmp_root.iterdir() if d.is_dir()]
     assert len(runtime_cwds) == 1
     # Nothing staged: no `.claude/` dir is created when the bundle is empty.
     assert not (runtime_cwds[0] / ".claude").exists()
+
+
+@pytest.fixture
+def sessions(monkeypatch) -> list[tuple[Path, list[str]]]:
+    """The cwd of every session of the dummy harness, and what it held at the
+    start. Each session leaves a file there."""
+    seen: list[tuple[Path, list[str]]] = []
+    invoke = DummyProvider.invoke
+
+    def work(self, prompt, cwd, **kwargs):
+        seen.append((cwd, sorted(p.name for p in cwd.iterdir())))
+        (cwd / f"left-by-{len(seen)}").touch()
+        if prompt == "rate-limited once" and len(seen) == 1:
+            raise RateLimitError("slow down", retry_after=0.001)
+        return invoke(self, prompt=prompt, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(DummyProvider, "invoke", work)
+    return seen
+
+
+def _run_task(root: Path, text: str, **request) -> int:
+    (root / "evals" / "suites" / "skill-a" / "tasks" / "basic.yaml").write_text(text)
+    fields = {
+        "specs": [("skill-a", None)],
+        "provider": "dummy",
+        "model": "",
+        "k": 1,
+        "n_parallel": 1,
+        "without_skill": False,
+        **request,
+    }
+    return run(load_config(root), RunRequest(**fields))
+
+
+def test_skill_triggers_share_a_cwd_staged_once(tmp_path, sessions, monkeypatch):
+    staged = []
+    stage_run_env = DummyProvider.stage_run_env
+
+    def stage(self, cwd, *args, **kwargs):
+        staged.append(cwd)
+        return stage_run_env(self, cwd, *args, **kwargs)
+
+    monkeypatch.setattr(DummyProvider, "stage_run_env", stage)
+    root = _setup_project(tmp_path)
+    _run_task(root, "kind: trigger\nskill: skill-a\npositive: [a, b]\n", k=2)
+
+    assert len(sessions) == 4
+    [cwd] = {cwd for cwd, _ in sessions}
+    assert staged == [cwd]
+    # Its path is in the system prompt, where it must not tell what goes on.
+    assert set(cwd.name) <= set("0123456789abcdef")
+
+
+def test_tool_triggers_do_not_see_each_others_files(tmp_path, sessions):
+    """The agent works until it reaches for the tool, or to the end."""
+    root = _setup_project(tmp_path)
+    with (root / "evals" / "config.yaml").open("a") as fh:
+        fh.write("mcp_servers: {files: {command: sh}}\n")
+    _run_task(
+        root,
+        "kind: trigger\nmcp_tool: {server: files, tool: search}\npositive: [a, b]\n",
+    )
+
+    assert len({cwd for cwd, _ in sessions}) == 2
+    assert [content for _, content in sessions] == [[".claude"], [".claude"]]
+
+
+def test_a_rate_limited_session_leaves_nothing_to_its_retry(tmp_path, sessions):
+    root = _setup_project(tmp_path)
+    assert _run_task(root, "prompt: rate-limited once\n") == 0
+
+    (first, _), (second, content) = sessions
+    assert first != second
+    assert content == [".claude"]
+    [run_dir] = (root / "evals" / "runs").iterdir()
+    archive = run_dir / "artifacts" / "skill-a" / "basic" / "attempt-1" / "cwd"
+    assert not (archive / "left-by-1").exists()
+    assert (archive / "left-by-2").exists()
