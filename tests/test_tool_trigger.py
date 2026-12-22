@@ -117,6 +117,10 @@ def test_a_positive_case_is_cut_on_another_servers_tool():
     assert state.detected_tool == "mcp__notes__search"
     assert state.kill_signal.is_set()
 
+    # What the agent does until the process is gone changes nothing.
+    _stream(state, _TARGET)
+    assert state.detected_tool == "mcp__notes__search"
+
 
 def test_a_wrong_tool_before_the_target_is_a_routing_miss():
     """The kill can leave both calls in the transcript — Copilot announces

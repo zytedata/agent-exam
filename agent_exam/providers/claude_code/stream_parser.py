@@ -29,6 +29,8 @@ class StreamState(HarnessState):
     _cur_tool_name: str | None = None
     _cur_tool_use_id: str | None = None
     _cur_accumulated: str = ""
+    # Whether the message being streamed calls a tool.
+    _calls_tool: bool = False
 
 
 def drain_stream(stdout: IO[bytes], state: StreamState) -> None:
@@ -77,8 +79,11 @@ def _dispatch_skill_detection(se: dict, state: StreamState) -> None:
         cb = se.get("content_block") or {}
         if cb.get("type") == "tool_use":
             name = cb.get("name", "")
+            state._calls_tool = True
             if state.target_tool:
-                if settles_tool_trigger(
+                # What follows the first detection, before the process is
+                # gone, is not what settled the trigger.
+                if state.detected_tool is None and settles_tool_trigger(
                     name, state.target_tool, state.negative_trigger_mode
                 ):
                     state.detected_tool = name
@@ -99,7 +104,7 @@ def _dispatch_skill_detection(se: dict, state: StreamState) -> None:
         if delta.get("type") == "input_json_delta":
             state._cur_accumulated += delta.get("partial_json", "")
             skill = detect_from_partial(state._cur_tool_name, state._cur_accumulated)
-            if skill is not None:
+            if skill is not None and state.detected_skill is None:
                 # Kill on ANY skill invocation, not just the target. Which
                 # skill fired is a property of the run; the `first_skill` /
                 # `skill_not_invoked` assertions decide pass/fail against
@@ -118,15 +123,17 @@ def _dispatch_skill_detection(se: dict, state: StreamState) -> None:
         state._cur_tool_name = None
         state._cur_tool_use_id = None
         state._cur_accumulated = ""
-        # Negative-trigger mode: end of the first assistant turn with
-        # no skill fire is a decisive "skill didn't route here" signal.
-        # A tool target settles on the target call or on the turn ending
-        # of its own accord, so message_stop — which also ends a message
-        # that only announced tool calls — decides nothing there.
-        if (
-            state.negative_trigger_mode
-            and state.target_tool is None
-            and se_type == "message_stop"
-            and state.detected_skill is None
-        ):
-            state.kill_signal.set()
+        if se_type == "message_stop":
+            # Negative-trigger mode: a message that calls no tool ends the
+            # turn, and with no skill fired that is a decisive "skill didn't
+            # route here" signal. After a `Read` the agent goes on, and can
+            # still fire one; any other tool has settled it by now. A tool
+            # target settles on the target call or on the run ending of its
+            # own accord, so message_stop decides nothing there.
+            if (
+                state.negative_trigger_mode
+                and state.target_tool is None
+                and not state._calls_tool
+            ):
+                state.kill_signal.set()
+            state._calls_tool = False
