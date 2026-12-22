@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -19,8 +18,7 @@ from agent_exam.errors import (
     RateLimitError,
     UsageError,
 )
-from agent_exam.providers.pi.provider import PiProvider, _wait_for_trigger
-from agent_exam.providers.pi.stream_parser import StreamState
+from agent_exam.providers.pi.provider import PiProvider
 from agent_exam.runner import RunRequest, run
 from agent_exam.schemas import ToolCallBlock
 
@@ -101,7 +99,7 @@ def _failure(error: str) -> dict:
 
 
 def _invoke(cwd: Path, prompt="hi", model="", stop=False, timeout=30, **options):
-    return PiProvider()._invoke_once(
+    return PiProvider().invoke(
         prompt=prompt,
         model=model,
         cwd=cwd,
@@ -406,22 +404,6 @@ def test_a_trigger_run_can_time_out(pi, cwd):
 
     with pytest.raises(ProviderTimeout):
         _invoke(cwd, stop=True, timeout=0.5)
-
-
-def test_an_interrupted_trigger_run_leaves_no_process_behind():
-    class _Interrupted:
-        def wait(self, timeout=None):
-            raise KeyboardInterrupt
-
-    process = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            _wait_for_trigger(process, StreamState(kill_signal=_Interrupted()), 30)
-        assert process.wait(timeout=10) != 0
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
 
 
 def test_a_task_runs_and_is_graded(pi, tmp_path):

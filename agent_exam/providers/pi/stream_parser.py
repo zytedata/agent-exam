@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-import threading
-from collections import deque
 from dataclasses import dataclass, field
 from typing import IO, TYPE_CHECKING
 
 from ...mcp import settles_tool_trigger
+from ..harness_run import HarnessState, iter_lines
 from .skill_detect import explicit_skill, only_looks_around, skills_read_by
 from .tool_names import ToolNames
 from .transcripts import message_text
@@ -23,39 +22,20 @@ these, or repeat them."""
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state filled by the reader thread as JSONL events arrive."""
+class StreamState(HarnessState):
+    """What the reader thread learns from pi's event stream."""
 
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
     events: list[dict] = field(default_factory=list)
     tool_names: ToolNames = field(default_factory=ToolNames)
 
-    # Trigger runs only. `kill_signal` fires once the routing decision is
-    # known, so the provider's main thread can cut the run short.
-    skill_detection_enabled: bool = False
-    target_tool: str | None = None
-    negative_trigger_mode: bool = False
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-
 
 def drain_stream(stdout: IO[bytes], state: StreamState, raw_path: Path) -> None:
-    """Read pi's JSONL events, keeping a verbatim copy at *raw_path*.
-
-    Lines are split on LF alone, as pi frames them: JSON strings may hold
-    other characters that text mode takes for line breaks.
-    """
-    with raw_path.open("wb") as raw_out:
-        for line in stdout:
-            raw_out.write(line)
-            _dispatch(line, state)
+    """Read pi's JSONL events, keeping a verbatim copy at *raw_path*."""
+    for line in iter_lines(stdout, raw_path):
+        _dispatch(line, state)
 
 
-def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
-    while chunk := stderr.read1(4096):  # type: ignore[attr-defined]
-        state.stderr_tail.extend(chunk)
-
-
-def _dispatch(line: bytes | str, state: StreamState) -> None:
+def _dispatch(line: str, state: StreamState) -> None:
     try:
         event = json.loads(line)
     except ValueError:
