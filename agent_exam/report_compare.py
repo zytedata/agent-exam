@@ -8,17 +8,38 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
-from .commands._format import THRESHOLDS, delta_marker
+#: Relative change of a metric from which on it is worth pointing out.
+THRESHOLDS = {
+    "cost_usd": 0.15,  # ±15%
+    "peak_context": 0.20,  # ±20%
+    "wall_time_seconds": 0.25,  # ±25%
+}
 
 
-@dataclass
+def delta_marker(new: float | None, old: float | None, metric: str) -> str:
+    """Return a short delta description, or '' if within threshold / missing.
+
+    Example outputs:
+        "" (within threshold)
+        "+42%"
+        "-25%"
+        "new"
+        "gone"
+    """
+    if not new or not old:
+        return "new" if new else "gone" if old else ""
+    delta = (new - old) / old
+    if abs(delta) < THRESHOLDS[metric]:
+        return ""
+    sign = "+" if delta > 0 else ""
+    return f"{sign}{delta * 100:.0f}%"
+
+
+@dataclass(frozen=True, order=True)
 class AttemptKey:
     suite: str
     task: str
     attempt: int
-
-    def __hash__(self):
-        return hash((self.suite, self.task, self.attempt))
 
     def __str__(self):
         return f"{self.suite}::{self.task} attempt-{self.attempt}"
@@ -59,6 +80,9 @@ class DiffResult:
     verdict_changes: list[VerdictChange] = field(default_factory=list)
     metric_deltas: list[MetricDelta] = field(default_factory=list)
     grader_changes: list[GraderChange] = field(default_factory=list)
+    # Attempts only one of the reports has, which nothing above covers.
+    only_before: list[AttemptKey] = field(default_factory=list)
+    only_after: list[AttemptKey] = field(default_factory=list)
 
 
 def assertion_key(type_name: str, config: object) -> str:
@@ -113,12 +137,6 @@ def _index_attempts(attempts: list[dict]) -> dict[AttemptKey, dict]:
     return {AttemptKey(a["suite"], a["task"], a["attempt"]): a for a in attempts}
 
 
-def _index_assertions(attempt: dict) -> dict[str, dict]:
-    return {
-        assertion_key(a["type"], a["config"]): a for a in attempt.get("assertions", [])
-    }
-
-
 def compare_reports(
     before_attempts: list[dict],
     after_attempts: list[dict],
@@ -134,12 +152,13 @@ def compare_reports(
     """
     before = _index_attempts(before_attempts)
     after = _index_attempts(after_attempts)
-    result = DiffResult()
+    result = DiffResult(
+        only_before=sorted(set(before) - set(after)),
+        only_after=sorted(set(after) - set(before)),
+    )
 
     # Verdict changes — limited to attempts present in both.
-    for key in sorted(
-        set(before) & set(after), key=lambda k: (k.suite, k.task, k.attempt)
-    ):
+    for key in sorted(set(before) & set(after)):
         if before[key]["verdict"] != after[key]["verdict"]:
             result.verdict_changes.append(
                 VerdictChange(
@@ -151,19 +170,16 @@ def compare_reports(
 
     # Metric deltas — need attempt.json for both sides.
     if before_attempt_meta and after_attempt_meta:
-        for key in sorted(
-            set(before_attempt_meta) & set(after_attempt_meta),
-            key=lambda k: (k.suite, k.task, k.attempt),
-        ):
+        for key in sorted(set(before_attempt_meta) & set(after_attempt_meta)):
             b = before_attempt_meta[key].get("metrics", {})
             a = after_attempt_meta[key].get("metrics", {})
-            for metric in THRESHOLDS:
+            for metric, threshold in THRESHOLDS.items():
                 b_val = _metric_val(b, metric)
                 a_val = _metric_val(a, metric)
                 if b_val is None or a_val is None or b_val == 0:
                     continue
                 pct = (a_val - b_val) / b_val
-                if abs(pct) < THRESHOLDS[metric]:
+                if abs(pct) < threshold:
                     continue
                 result.metric_deltas.append(
                     MetricDelta(
@@ -184,58 +200,48 @@ def compare_reports(
 
 
 def _compare_grader_defs(before: dict, after: dict) -> list[GraderChange]:
-    def _per_task_assertions(attempts: dict) -> dict[tuple[str, str], dict]:
-        out: dict[tuple[str, str], dict] = {}
-        for key, attempt in attempts.items():
-            st = (key.suite, key.task)
-            if st in out:
-                continue  # first attempt wins — all attempts share assertions
-            out[st] = _index_assertions(attempt)
-        return out
-
-    b_by_task = _per_task_assertions(before)
-    a_by_task = _per_task_assertions(after)
-
+    b_by_task, a_by_task = _configs_by_task(before), _configs_by_task(after)
     changes: list[GraderChange] = []
-    for st in sorted(set(b_by_task) & set(a_by_task)):
-        suite, task = st
-        b = b_by_task[st]
-        a = a_by_task[st]
-        for ak, entry in a.items():
-            if ak not in b:
-                changes.append(
-                    GraderChange(
-                        suite=suite,
-                        task=task,
-                        assertion_key=ak,
-                        kind="added",
-                        after_config=entry.get("config"),
-                    )
-                )
-                continue
-            if b[ak].get("config") != entry.get("config"):
-                changes.append(
-                    GraderChange(
-                        suite=suite,
-                        task=task,
-                        assertion_key=ak,
-                        kind="definition-changed",
-                        before_config=b[ak].get("config"),
-                        after_config=entry.get("config"),
-                    )
-                )
-        for bk, entry in b.items():
-            if bk not in a:
-                changes.append(
-                    GraderChange(
-                        suite=suite,
-                        task=task,
-                        assertion_key=bk,
-                        kind="removed",
-                        before_config=entry.get("config"),
-                    )
-                )
+    for suite, task in sorted(set(b_by_task) & set(a_by_task)):
+        b, a = b_by_task[suite, task], a_by_task[suite, task]
+        for key in dict.fromkeys([*a, *b]):
+            # Several assertions may share a key, e.g. two patterns looked for
+            # in one file. Those that are in both reports cancel out, and what
+            # is left is paired up in order.
+            removed, added = list(b.get(key, [])), list(a.get(key, []))
+            for config in b.get(key, []):
+                if config in added:
+                    added.remove(config)
+                    removed.remove(config)
+            changes.extend(
+                GraderChange(suite, task, key, "definition-changed", old, new)
+                for old, new in zip(removed, added, strict=False)
+            )
+            changes.extend(
+                GraderChange(suite, task, key, "added", after_config=config)
+                for config in added[len(removed) :]
+            )
+            changes.extend(
+                GraderChange(suite, task, key, "removed", before_config=config)
+                for config in removed[len(added) :]
+            )
     return changes
+
+
+def _configs_by_task(attempts: dict) -> dict[tuple[str, str], dict[str, list]]:
+    """The configs of each task's assertions, by `assertion_key`."""
+    out: dict[tuple[str, str], dict[str, list]] = {}
+    for key, attempt in attempts.items():
+        # All attempts share their assertions, but those of one that timed out
+        # or broke down were never evaluated and are not in the report.
+        if (key.suite, key.task) in out or attempt["verdict"] in ("timeout", "error"):
+            continue
+        configs = out[key.suite, key.task] = {}
+        for a in attempt.get("assertions", []):
+            configs.setdefault(assertion_key(a["type"], a["config"]), []).append(
+                a["config"]
+            )
+    return out
 
 
 def _metric_val(metrics: dict, metric: str) -> float | None:
@@ -249,6 +255,7 @@ def _metric_val(metrics: dict, metric: str) -> float | None:
 
 
 __all__ = [
+    "THRESHOLDS",
     "AttemptKey",
     "DiffResult",
     "GraderChange",

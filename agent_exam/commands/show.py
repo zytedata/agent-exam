@@ -9,23 +9,19 @@ from typing import TYPE_CHECKING
 import click
 
 from ..ids import list_run_ids
-from ..providers.claude_code.transcripts import (
-    _is_harness_rejection,
-    _is_permission_denial,
-)
+from ..providers import PROVIDERS, Provider
 from ..run_modes import banner_lines
 from ._format import (
-    THRESHOLDS,
     _visual_width,
-    delta_marker,
     fmt_cost,
     fmt_ctx,
+    fmt_deltas,
     fmt_pass_ratio,
     fmt_wall,
     iso_duration,
     render_table,
 )
-from ._loader import RunData, load_run, parse_run_spec
+from ._loader import Report, RunData, load_run, parse_run_spec, previous_runs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,8 +89,7 @@ def run(
                     err=True,
                 )
                 return 2
-        _show_suite_summary(data, report, scope.suite)
-        return 0
+        return _show_suite_summary(data, report, scope.suite)
     return _show_attempt_detail(
         data,
         report,
@@ -121,25 +116,31 @@ def _show_run_summary(evals_dir: Path, data: RunData, report) -> None:
         f"Mode:      {rj.get('run_mode', '?')}",
         f"Models:    {_resolve_models(rj, data, report)}",
         f"Started:   {rj.get('started_at', '')}  (duration {fmt_wall(dur) if dur else '—'})",
-        f"Report:    {_fmt_report_line(data, report)}",
+        f"Report:    {_fmt_report_line(data, report, report.attempts)}",
     ]
     click.echo("\n".join(header_lines))
     click.echo("")
 
-    prev_report = _load_prev_report(evals_dir, data.run_id)
+    previous = previous_runs(
+        evals_dir, data, dict.fromkeys((a["suite"], a["task"]) for a in report.attempts)
+    )
 
     rows = []
     for a in report.attempts:
         meta = data.load_attempt_metadata(a["suite"], a["task"], a["attempt"])
         metrics = (meta or {}).get("metrics") or {}
-        prev_meta = _load_prev_metadata(prev_report, evals_dir, a)
 
         cost = metrics.get("cost_usd")
         wall = metrics.get("wall_time_seconds")
         ctx = metrics.get("peak_context")
 
-        prev_metrics = (prev_meta or {}).get("metrics") or {}
-        deltas = _format_deltas(metrics, prev_metrics)
+        prev_run = previous.get((a["suite"], a["task"]))
+        prev_meta = prev_run and prev_run.load_attempt_metadata(
+            a["suite"], a["task"], a["attempt"]
+        )
+        deltas = (
+            fmt_deltas(metrics, prev_meta.get("metrics") or {}) if prev_meta else ""
+        )
 
         rows.append(
             [
@@ -171,7 +172,8 @@ def _show_run_summary(evals_dir: Path, data: RunData, report) -> None:
     )
     click.echo("")
     click.echo(f"Run dir:   {data.paths.run_dir}")
-    click.echo(f"Report:    {report.path}")
+    for r in _reports_of(data, report, report.attempts):
+        click.echo(f"Report:    {r.path}")
     # Concrete drill-down: first attempt's suite::task, against THIS run
     # (not the abstract `latest::<suite>::<task>` — copying that from the
     # footer to the shell strips the run context).
@@ -181,14 +183,14 @@ def _show_run_summary(evals_dir: Path, data: RunData, report) -> None:
         click.echo(f"Inspect:   uv run agent-exam show {example}")
 
 
-def _show_suite_summary(data: RunData, report, suite: str) -> None:
+def _show_suite_summary(data: RunData, report, suite: str) -> int:
     matching = [a for a in report.attempts if a["suite"] == suite]
     if not matching:
         click.echo(f"no attempts for suite {suite!r} in {data.run_id}", err=True)
-        return
+        return 2
     click.echo(f"Run:     {data.run_id}")
     click.echo(f"Suite:   {suite}")
-    click.echo(f"Report:  {_fmt_report_line(data, report)}")
+    click.echo(f"Report:  {_fmt_report_line(data, report, matching)}")
     click.echo("")
     rows = []
     for a in matching:
@@ -203,6 +205,7 @@ def _show_suite_summary(data: RunData, report, suite: str) -> None:
             ]
         )
     click.echo(render_table(rows, ["TASK", "ATTEMPT", "PASSED", "TOOLS"]))
+    return 0
 
 
 def _show_attempt_detail(
@@ -277,7 +280,7 @@ def _show_attempt_detail(
         )
         kv("Provider", provider)
         kv("Model", model)
-        kv("Report", _fmt_report_line(data, report))
+        kv("Report", _fmt_report_line(data, report, [entry]))
         kv("Passed", fmt_pass_ratio(entry))
         kv(
             "Metrics",
@@ -314,7 +317,7 @@ def _show_attempt_detail(
                 click.echo("")  # blank line between assertions
             _render_assertion(a)
         if show_issues:
-            _render_tool_issues(data, entry)
+            _render_tool_issues(data, entry, provider)
     return 0
 
 
@@ -395,21 +398,26 @@ def _resolve_models(rj: dict, data, report) -> str:
     return ", ".join(seen)
 
 
-def _fmt_report_line(data: RunData, current) -> str:
-    """Render the current report's timestamp; when the run has more than
-    one report (the rescore case), append a compact list of the others
-    and a hint about `--report <ts>`. Silent when there's only one.
+def _reports_of(data: RunData, report, entries: list[dict]) -> list[Report]:
+    """The reports the verdicts of *entries* are from, newest first: several
+    after a rescore of part of the run.
     """
-    all_reports = data.reports
-    if len(all_reports) <= 1:
-        return current.timestamp
-    others = [
-        r.timestamp for r in reversed(all_reports) if r.timestamp != current.timestamp
-    ]
-    return (
-        f"{current.timestamp} ({len(all_reports)} total; "
-        f"others: {', '.join(others)}; use --report <ts> to pick)"
-    )
+    timestamps = {e["report"] for e in entries} or {report.timestamp}
+    return [r for r in reversed(data.reports) if r.timestamp in timestamps]
+
+
+def _fmt_report_line(data: RunData, report, entries: list[dict]) -> str:
+    """Render the timestamps of the reports *entries* are from; when the run
+    has more than one report (the rescore case), append a compact list of the
+    others and a hint about `--report <ts>`. Silent when there's only one.
+    """
+    used = [r.timestamp for r in _reports_of(data, report, entries)]
+    line = ", ".join(used)
+    if len(data.reports) <= 1:
+        return line
+    others = [r.timestamp for r in reversed(data.reports) if r.timestamp not in used]
+    hint = f"others: {', '.join(others)}; " if others else ""
+    return f"{line} ({len(data.reports)} total; {hint}use --report <ts> to pick)"
 
 
 def _section(title: str, stats: str | None = None) -> None:
@@ -437,7 +445,7 @@ def _section(title: str, stats: str | None = None) -> None:
     click.echo(f"{left}{middle}{right}")
 
 
-def _render_tool_issues(data: RunData, entry: dict) -> None:
+def _render_tool_issues(data: RunData, entry: dict, provider: str) -> None:
     """List any tool calls with permission_denied / rejected / error status.
 
     Surfaces issues the counters already summarize, so the user doesn't
@@ -454,6 +462,7 @@ def _render_tool_issues(data: RunData, entry: dict) -> None:
     if not traj_path.exists():
         return
     turns = json.loads(traj_path.read_text()).get("turns", [])
+    classify = PROVIDERS.get(provider, Provider).classify_tool_error
     issues: list[
         tuple[str, str, str, str, str]
     ] = []  # (status, turn, name, input, result)
@@ -468,13 +477,8 @@ def _render_tool_issues(data: RunData, entry: dict) -> None:
                     continue
                 status = block.get("status", "ok")
                 result = block.get("result", "") or ""
-                # Lift error→permission_denied / rejected where pattern
-                # matches — matches the backfill / counter logic.
                 if status == "error":
-                    if _is_permission_denial(result):
-                        status = "permission_denied"
-                    elif _is_harness_rejection(result):
-                        status = "rejected"
+                    status = classify(result)
                 if status in ("permission_denied", "rejected", "error", "aborted"):
                     inp = block.get("input", {})
                     cmd = inp.get("command") if isinstance(inp, dict) else None
@@ -661,58 +665,3 @@ def _truncate_inline_config(cfg, n: int = 200) -> str:
     else:
         text = json.dumps(cfg, default=str)
     return text if len(text) <= n else text[:n] + "..."
-
-
-def _load_prev_report(evals_dir: Path, current_run_id: str):
-    """Walk back for the previous run whose `run_mode` matches the current's.
-
-    Mixing normal and reality-check runs would otherwise produce misleading
-    metric deltas — two runs with different loaded-skill sets aren't a
-    fair comparison.
-    """
-    ids = list_run_ids(evals_dir / "runs")
-    if current_run_id not in ids:
-        return None
-    try:
-        current = load_run(evals_dir, current_run_id)
-    except Exception:
-        return None
-    current_mode = current.run_json.get("run_mode", "run")
-    idx = ids.index(current_run_id)
-    for prev_id in reversed(ids[:idx]):
-        try:
-            prev_run = load_run(evals_dir, prev_id)
-        except Exception:  # noqa: S112 -- a half-written or corrupt run dir is skipped, not fatal
-            continue
-        if prev_run.run_json.get("run_mode", "run") == current_mode:
-            return prev_run
-    return None
-
-
-def _load_prev_metadata(prev_run, evals_dir: Path, attempt_entry: dict) -> dict | None:
-    if prev_run is None:
-        return None
-    return prev_run.load_attempt_metadata(
-        attempt_entry["suite"], attempt_entry["task"], attempt_entry["attempt"]
-    )
-
-
-def _format_deltas(current: dict, prev: dict) -> str:
-    if not prev:
-        return ""
-    parts = []
-    for metric in THRESHOLDS:
-        new = current.get(metric)
-        old = prev.get(metric)
-        marker = delta_marker(new, old, metric)
-        if marker:
-            parts.append(f"{_short(metric)} {marker}")
-    return ", ".join(parts)
-
-
-def _short(metric: str) -> str:
-    return {
-        "cost_usd": "cost",
-        "peak_context": "ctx",
-        "wall_time_seconds": "wall",
-    }.get(metric, metric)

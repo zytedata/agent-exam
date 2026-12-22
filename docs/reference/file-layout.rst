@@ -111,8 +111,10 @@ timestamp-based run ids:
                                   # in a timeout or an error
 
       reports/                    # how the run was graded. one file per report
-        2026-04-23-1423.json      # initial report — every attempt
-        2026-04-23-1500.json      # rescore — only the attempts in scope
+        2026-04-23-142300.json    # initial report — every attempt
+        2026-04-23-150000.json    # rescore — only the attempts in scope
+
+The current verdict of an attempt is the one in the newest report that has it.
 
 The raw harness-specific transcript is not copied, since it is too
 format-dependent; :file:`attempt.json` stores its path as

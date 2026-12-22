@@ -17,9 +17,9 @@ Suite spec
     suite that has one.
 
 Run-id aliases
-    ``runs``, ``show``, ``history``, ``diff`` and ``rescore`` all accept
-    ``latest`` (the most recent run) and ``prev`` (the one before it) in place
-    of a run id.
+    ``show``, ``diff`` and ``rescore`` all accept ``latest`` (the most recent
+    run) and ``prev`` (the one before it) in place of a run id. A run that was
+    interrupted before it wrote its :file:`run.json` does not count for either.
 
 A bare ``agent-exam`` prints help. A first positional argument that is not a
 reserved verb is treated as a suite spec and dispatched to ``run``, so
@@ -119,13 +119,14 @@ cost and duration.
 The spec defaults to ``latest``.
 
 The summary table includes a ``Δ vs prev`` column comparing each attempt to the
-previous run of the same task; it is empty on a first run. The per-task view
-prints each assertion's verdict and reason, judge reasoning inline, and the
-path to the raw harness transcript.
+same attempt in the last run that had the task, in the same mode and on the same
+harness and model; it is empty when there is none. The per-task view prints each
+assertion's verdict and reason, judge reasoning inline, and the path to the raw
+harness transcript.
 
 ``--report <timestamp>``
-    Inspect a specific report file instead of the latest one. Useful after
-    ``rescore`` has written new reports.
+    Show only what is in one report file, instead of the latest verdict of each
+    attempt. Useful after ``rescore`` has written new reports.
 
 ``--no-issues``
     Do not list problematic tool calls (permission denials, rejections,
@@ -136,11 +137,19 @@ path to the raw harness transcript.
 
 .. code-block:: bash
 
-    agent-exam history <suite>::<task>    # this task's latest attempt, per run
+    agent-exam history <suite>::<task>    # this task's attempts, per run
     agent-exam history <suite>            # all tasks in the suite, per run
 
-Medians and ranges across recent runs, with delta highlights. For trends across
-every suite, use ``runs``.
+One row per run, newest first. For a task, that is the harness and model, how
+many attempts passed, the assertions each of them passed, and the median cost,
+wall time and peak context of the attempts, with their range when they differ.
+``Δ vs prev`` highlights where a median moved since the last run in the same
+mode, on the same harness and model. For a suite, it is how many attempts
+passed, their total cost and their highest wall time and peak context. For
+trends across every suite, use ``runs``.
+
+Attempts that ended as ``known_issue`` or ``unexpected_pass`` are counted apart,
+as ``+N known``.
 
 ``--limit <int>``
     Maximum rows to show. Defaults to 10.
@@ -156,7 +165,10 @@ every suite, use ``runs``.
     agent-exam diff <run-a> <run-b>
     agent-exam diff prev latest
 
-A text diff of verdict changes, metric deltas and grader changes.
+A text diff of verdict changes, metric deltas and grader changes. Attempts that
+only one of the runs has are listed as not compared. A warning says when the
+runs differ in mode, harness or model, which can explain a change as well as the
+skill does.
 
 ``--report-a <timestamp>`` / ``--report-b <timestamp>``
     Pick a specific report within each run.
@@ -164,9 +176,8 @@ A text diff of verdict changes, metric deltas and grader changes.
 ``--scope <spec>``
     Restrict the comparison to ``<suite>`` or ``<suite>::<task>``.
 
-Both ``show`` and ``diff`` flag deltas above hard thresholds (±15% cost, ±20%
-peak context, ±25% wall) as warnings even when assertions pass. Reality-check
-runs are excluded from lift-style comparisons against normal runs.
+``show``, ``history`` and ``diff`` point out deltas above hard thresholds (±15%
+cost, ±20% peak context, ±25% wall) even when assertions pass.
 
 .. _cli-rescore:
 
