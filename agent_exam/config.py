@@ -72,12 +72,11 @@ class ProviderConfig(_StrictModel):
     permission_mode: str | None = None
     # Names of Claude Code plugins whose presence in the agent session
     # would invalidate eval results — typically a plugin that ships the
-    # same skills this repo stages via `skills_dirs`. Claude Code loads
-    # user-enabled plugins from `~/.claude/settings.json` additively, so
-    # `<plugin>:<skill>` would load alongside our staged `<skill>` and
-    # `--without-skill` exclusion couldn't touch it. The runner warns at
-    # run start if any blocked plugin is enabled; doctor's probe check
-    # warns if one actually appears in the loaded skill listing.
+    # same skills this repo stages via `skills_dirs`: its `<plugin>:<skill>`
+    # would load alongside our staged `<skill>`, where `--without-skill`
+    # can't touch it. Runs use `--setting-sources project,local`, so the
+    # plugins enabled in `~/.claude/settings.json` don't load; doctor's probe
+    # check warns if one appears in the loaded skill listing all the same.
     blocked_plugins: list[str] = Field(default_factory=list)
     # OpenCode-specific: run with --pure by default (disables external plugins).
     pure: bool = True

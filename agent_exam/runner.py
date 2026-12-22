@@ -417,9 +417,9 @@ def _skills_to_exclude(
 def _check_environment(cfg: Config, provider: Provider, tasks: list[Task]) -> None:
     """Warn about what could spoil the results on this machine, and refuse a
     run whose MCP servers are not usable."""
-    # Provider-specific pre-run warnings (e.g. Claude Code warns if a
-    # blocked plugin is enabled in settings.json). Generic runner stays
-    # provider-agnostic — each provider owns its own check set.
+    # Provider-specific pre-run warnings (e.g. Copilot CLI warns of personal
+    # skills that could leak in). Generic runner stays provider-agnostic —
+    # each provider owns its own check set.
     for warning in provider.pre_run_warnings(cfg):
         _emit_warning(warning)
 
@@ -529,7 +529,9 @@ def _run_attempts(
             # time to abandon it. Generic runner stays
             # provider-agnostic and just prints what comes back.
             session_checked = True
-            for warning in context.provider.session_checks(outcome.run_result, cfg):
+            for warning in context.provider.session_checks(
+                outcome.run_result, cfg, skills_excluded=context.skills_excluded
+            ):
                 if warning.status != "OK":
                     _emit_warning(warning)
         progress.attempt_scoring(outcome)

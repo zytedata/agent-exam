@@ -181,7 +181,7 @@ def test_what_a_session_reveals_is_told_once(
     """By the first attempt that has something to tell."""
     failing_prompts["fine"] = ProviderTimeout("too slow")
     checks = [CheckResult("skills", "OK"), CheckResult("plugins", "WARN", "one is on")]
-    monkeypatch.setattr(DummyProvider, "session_checks", lambda *args: checks)
+    monkeypatch.setattr(DummyProvider, "session_checks", lambda *args, **kwargs: checks)
     root = _project(tmp_path, **_THREE_TASKS)
     assert _run(root, k=2) == 1
     assert _results(root)[1] == {
@@ -212,6 +212,19 @@ def test_a_trigger_that_timed_out_with_its_answer_is_graded(tmp_path, failing_pr
     root = _project(tmp_path, t="kind: trigger\nskill: demo\npositive: [bad]\n")
     assert _run(root) == 1
     assert _results(root)[1] == {"t-0/1": "fail"}
+
+
+def test_a_session_is_not_checked_for_the_skills_left_out(tmp_path, monkeypatch):
+    left_out = []
+
+    def session_checks(self, run_result, cfg, skills_excluded):
+        left_out.append(skills_excluded)
+        return []
+
+    monkeypatch.setattr(DummyProvider, "session_checks", session_checks)
+    root = _project(tmp_path)
+    assert _run(root, without_skill=True) == 0
+    assert left_out == [{"demo"}]
 
 
 def test_an_archive_cut_short_does_not_cost_the_attempt(tmp_path, monkeypatch, capsys):

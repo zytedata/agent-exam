@@ -366,8 +366,7 @@ def test_the_judges_harness_is_checked_too(tmp_path, monkeypatch):
 
 
 def test_an_unknown_judge_provider_fails(tmp_path, monkeypatch, capsys):
-    config = _JUDGED_ELSEWHERE.replace("claude_code", "dummy")
-    root = _make_project(tmp_path, config.replace("codex_cli", "nope"))
+    root = _make_project(tmp_path, "default_harness: dummy\njudge: {provider: nope}\n")
     monkeypatch.chdir(root)
     assert doctor.run() == 2
     out = capsys.readouterr().out

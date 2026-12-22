@@ -156,11 +156,17 @@ class Provider:
         """
         return []
 
-    def session_checks(self, run_result: RunResult, cfg: Config) -> list[CheckResult]:
+    def session_checks(
+        self,
+        run_result: RunResult,
+        cfg: Config,
+        skills_excluded: frozenset[str] = frozenset(),
+    ) -> list[CheckResult]:
         """Warnings the runner prints once, from the first finished attempt's
         transcript. For what an attempt reveals about the skills under test —
         e.g. whether the agent was shown enough of them to route on — as
         opposed to :meth:`probe_checks`, which is about the developer's setup.
+        *skills_excluded* names the discovered skills the run did not stage.
         Providers with nothing to check inherit this.
         """
         return []
