@@ -29,8 +29,9 @@ These appear at the top of any task file.
     optimization <trigger-dispatch>`.
 
 ``setup.env``
-    Environment-variable overrides for this task. String values set or
-    override; ``null`` removes the variable from the inherited environment.
+    Environment-variable overrides for this task. Values set or override, with
+    booleans as ``true`` and ``false``; ``null`` removes the variable from the
+    inherited environment.
 
 ``concurrency_group``
     Name of a concurrency limiter declared in :file:`evals/config.yaml`. Tasks
@@ -50,8 +51,8 @@ These appear at the top of any task file.
     ``default_task_timeout_seconds``.
 
 ``known_issue``
-    Marks the whole task as an expected failure. See
-    :ref:`assertion-meta-fields`.
+    Marks the whole task as an expected failure, or, in a trigger file, every
+    case of it. See :ref:`assertion-meta-fields`.
 
 ``<harness>``
     A harness-specific block, e.g. ``claude_code:``. See

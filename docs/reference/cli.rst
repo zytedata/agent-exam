@@ -45,16 +45,18 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
     provider's ``default_model``.
 
 ``-k <int>``
-    Attempts per task. Defaults to 1.
+    Attempts per task, at least 1, which is the default.
 
 ``-n <int>``
     Parallelism cap. Defaults to 10; use ``-n 1`` for a fully serial run.
 
 ``--without-skill``
     Reality-check mode: run the suite with the suite's evaluated skills removed
-    from the bundle. Defaults to ``-k 1``, skips trigger tasks, and always
-    exits 0. The skills to exclude come from ``evaluated_skills`` in
-    :file:`suite.yml`, or the suite name when that file is absent.
+    from the bundle. Defaults to ``-k 1``, skips trigger tasks, and exits 0
+    whatever the assertions say. The skills to exclude come from
+    ``evaluated_skills`` in :file:`suite.yml`, or the suite name when that file
+    is absent. Refused when ``skills_dirs`` has none of them, since the run
+    would be a normal one.
 
 ``--no-skills``
     Reality-check mode with *every* skill removed, not just the suite's, so the
@@ -65,9 +67,9 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
     Reality-check mode with the skills in place but no MCP server attached, so
     what the servers were doing for the suite shows up as the difference. Skips
     trigger tasks with a ``tool`` target, which have no MCP call left to make.
-    Exits 0 whatever the verdicts. Refused when no server is declared, and
-    mutually exclusive with the two above — a run that withholds both cannot
-    say which of the two the difference is down to.
+    Exits 0 whatever the assertions say. Refused when no server is declared,
+    and mutually exclusive with the two above — a run that withholds both
+    cannot say which of the two the difference is down to.
 
 ``--no-triggers``
     Skip ``kind: trigger`` tasks and run only execute tasks. Implied by the two
@@ -90,6 +92,39 @@ A run skips the tasks wearing a tag configured ``exclude_by_default`` in
 :file:`evals/config.yaml`, the more narrowly it asked the less of that applies —
 see :ref:`tags` for the three cases. The header line reports what was skipped,
 and so does ``config.tasks_excluded_by_tag`` in the run's :file:`run.json`.
+
+.. _run-exit-codes:
+
+Exit codes
+----------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Code
+     - Meaning
+   * - 0
+     - Every attempt passed, not counting known issues. In a reality check: none
+       ended as ``error``.
+   * - 1
+     - An attempt ended as ``fail``, ``timeout`` or ``error``. In a reality
+       check, only an ``error`` counts.
+   * - 2
+     - The run could not start, or could not go on.
+   * - 3
+     - The rate limit of the harness or the judge did not lift.
+   * - 130
+     - Interrupted with Ctrl-C.
+   * - 143
+     - Terminated with SIGTERM.
+
+An attempt that breaks down — the harness crashes, an MCP server or its token
+endpoint is down — is an ``error``, and the others go on.
+
+A run that is cut short, with one of the last four codes, stops the agents it
+has started and still writes the report of the attempts that finished.
+``incomplete`` in its :file:`run.json` says so. Agents get two seconds to exit
+by themselves; press Ctrl-C again to not wait for them.
 
 ``runs`` — list recent runs
 ===========================

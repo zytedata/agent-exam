@@ -179,16 +179,16 @@ normally does not execute, and you pay for one short routing turn. The negative
 half of this is a skill-target optimization: with a ``tool:`` target, positives
 cut on the first MCP call and negatives run the turn out.
 
-**Shared working directory across attempts, for fixtureless triggers.** All
-fixtureless trigger attempts in a run share one working directory. Claude Code
-embeds the working-directory path in its system prompt, so a shared directory
-means a shared cache prefix and a sharp drop in input cost. Fixtured triggers
-need isolation and get a per-attempt directory like execute tasks, forfeiting
+**Shared working directory across attempts, for fixtureless skill triggers.**
+All of their attempts in a run share one working directory. Claude Code embeds
+the working-directory path in its system prompt, so a shared directory means a
+shared cache prefix and a sharp drop in input cost. Fixtured triggers need
+isolation, and with an ``mcp_tool`` target the agent has the time to leave
+files behind. Those get a per-attempt directory like execute tasks, forfeiting
 the cache win.
 
-**Batched dispatch in fixtureless trigger-only runs.** For each attempt index
-*K*, the runner dispatches "attempt *K* of every task" as a single parallel
-batch and waits for it before starting *K+1*. Across tasks the batches fan out
-fully; within a task, attempt 2 hits the cache attempt 1 populated. This is
-skipped for mixed runs and for runs containing fixtured triggers, where
-per-task paths kill the shared prefix.
+**Batched dispatch in runs of nothing but those.** The runner dispatches the
+first attempt of every task as a single parallel batch, and waits for it before
+starting all the others. Across tasks both batches fan out fully; within a
+task, the later attempts hit the cache the first one populated. This is skipped
+for runs with any other task, whose own path kills the shared prefix.

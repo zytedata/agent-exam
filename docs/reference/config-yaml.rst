@@ -12,8 +12,8 @@ Top-level fields
 ================
 
 ``default_harness``
-    The harness used when a run does not pass ``--provider``. Must match a key
-    in ``providers``. Defaults to ``claude_code``.
+    The harness used when a run does not pass ``--provider``. Defaults to
+    ``claude_code``.
 
 ``skills_dirs``
     Directories the skills under evaluation are staged from. See
@@ -56,7 +56,7 @@ workspace. Paths are absolute, or relative to the project root:
 It defaults to :file:`skills/` at the project root when that directory exists,
 so most projects can leave it out. When it resolves to nothing — no
 :file:`skills/` directory, nothing configured, and no pre-run hook supplying it
-— the runner raises an error.
+— the runner raises an error, as it does for a directory that does not exist.
 
 Each :file:`<dir>/<skill-name>/` is copied under the harness's own skill
 discovery path, so the agent loads them without a plugin manifest:
@@ -119,8 +119,8 @@ run would. The value it returns overrides ``skills_dirs`` from
 =============
 
 Each key is a harness identifier. Harnesses that are not selected for a run may
-still be present, but the fields inside each block are strict: an unknown field
-name fails config validation.
+still be present, but an unknown harness, or an unknown field inside of a
+block, fails config validation.
 
 Common fields
 -------------
@@ -267,8 +267,8 @@ No harness-specific fields beyond the common ones; the per-task
 ======================
 
 Named caps for tasks that share a limited external resource, such as a live API
-account. Each value is the maximum number of tasks in that group that may run
-in parallel within a single run:
+account. Each value, 1 or more, is the maximum number of tasks in that group
+that may run in parallel within a single run:
 
 .. code-block:: yaml
 
@@ -364,11 +364,11 @@ it with ``providers:``.
 
 A server whose token comes from OAuth obtains it via ``oauth`` instead of a
 pre-obtained token in ``env``/``headers``. Every attempt starts on an access
-token with most of its life ahead of it, sent as the bearer token of the
-server's ``Authorization`` header. A server that needs it elsewhere, such as
-a stdio server's ``env``, names an ``env_var`` under ``oauth`` instead, and
-its own ``env``/``headers`` reference it with ``${VAR}`` like a token
-obtained any other way. ``scope`` is optional.
+token that lasts for its whole timeout, or on a fresh one if none does, sent as
+the bearer token of the server's ``Authorization`` header. A server that needs
+it elsewhere, such as a stdio server's ``env``, names an ``env_var`` under
+``oauth`` instead, and its own ``env``/``headers`` reference it with ``${VAR}``
+like a token obtained any other way. ``scope`` is optional.
 
 The harness keeps the token it was handed for as long as the attempt lasts,
 so an authorization server issuing short-lived ones puts a ceiling on how
@@ -388,7 +388,8 @@ login in the browser, is logged in to once with ``agent-exam mcp login
         oauth: {}
 
 ``client_id`` names a client registered with the authorization server by hand,
-for one that offers no dynamic registration. Logins are stored per user in
+for one that offers no dynamic registration; it and ``scope`` can refer to
+``${VAR}``. Logins are stored per user in
 :file:`~/.config/agent-exam/mcp-oauth.json`, under ``XDG_CONFIG_HOME`` when it
 is set, keyed by server URL, so a CI job provisions that file.
 

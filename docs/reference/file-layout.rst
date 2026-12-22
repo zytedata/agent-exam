@@ -51,6 +51,10 @@ block:
       claude_code:
         default_model: claude-opus-5-5
 
+Task files end in :file:`.yaml`. :file:`tasks/*.yml` and :file:`suite.yaml` are
+rejected rather than ignored, and so are two files that make a task of the same
+name: :file:`trigger-0.yaml` and the first case of :file:`trigger.yaml`.
+
 Suites and fixtures are committed. **All fixtures live in version control** —
 evals have to be reproducible across machines and team members, so fixtures
 cannot be gitignored or regenerated locally. Prefer small plain-text fixtures
@@ -98,13 +102,14 @@ timestamp-based run ids:
 .. code-block:: text
 
     evals/runs/<run-id>/
-      run.json                    # run-level metadata: timestamps, config.
-                                  # written once
+      run.json                    # run-level metadata: timestamps, config,
+                                  # whether it is incomplete. written once
 
       artifacts/                  # what the skill produced. frozen once the
                                   # run completes; rescoring does not touch it
         <suite>/<task>/attempt-1/
           trajectory.json         # normalized per-turn record
+          raw_stream.jsonl        # the harness's own transcript
           cwd/                    # archived working tree the skill wrote
           attempt.json            # harness, model, timestamps, metrics, the
                                   # raw transcript path, and whether it ended
@@ -116,10 +121,17 @@ timestamp-based run ids:
 
 The current verdict of an attempt is the one in the newest report that has it.
 
-The raw harness-specific transcript is not copied, since it is too
-format-dependent; :file:`attempt.json` stores its path as
-``raw_transcript_path``. For Claude Code, run ``claude-measure-usage <path>``
-on it.
+``incomplete`` in :file:`run.json` is ``null`` for a run that got to its end.
+For one that was cut short, it has the ``reason`` (``interrupted``,
+``terminated``, or the error that ended the run), and the numbers of
+``attempts_planned`` and ``attempts_finished``.
+
+:file:`raw_stream.jsonl` is a copy of the transcript in the format of the
+harness, which :file:`attempt.json` refers to as ``raw_transcript_path``. For
+Claude Code, run ``claude-measure-usage <path>`` on it.
+
+Symlinks to something within the working tree are archived as symlinks, and
+what others lead to is copied.
 
 :file:`evals/runs/` is **gitignored**: runs are your local lab notebook, not a
 shared artifact. They are mostly reproducible from committed inputs and usually
