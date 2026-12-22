@@ -10,6 +10,7 @@ from agent_exam.providers import process_utils
 from agent_exam.providers.process_utils import (
     end_worker,
     kill_if_orphaned,
+    kill_leftovers,
     wait_or_terminate,
 )
 
@@ -137,3 +138,10 @@ def test_a_worker_on_windows_is_killed_with_its_harness(monkeypatch):
     end_worker(worker)
     assert commands == [["taskkill", "/F", "/T", "/PID", "4321"]]
     assert not worker.terminated
+
+
+def test_leftovers_on_windows_are_out_of_reach(monkeypatch):
+    """The tree of a process that has exited cannot be found there."""
+    monkeypatch.setattr(process_utils, "_WINDOWS", True)
+    monkeypatch.setattr(process_utils, "kill_tree", pytest.fail)
+    kill_leftovers(_Worker())

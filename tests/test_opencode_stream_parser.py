@@ -5,7 +5,12 @@ import json
 import pytest
 
 from agent_exam.config import ProviderConfig
-from agent_exam.errors import FrameworkError, RateLimitError, RateLimitExhausted
+from agent_exam.errors import (
+    FrameworkError,
+    ProviderTimeout,
+    RateLimitError,
+    RateLimitExhausted,
+)
 from agent_exam.providers.opencode.provider import OpenCodeProvider
 from agent_exam.providers.opencode.stream_parser import StreamState, _dispatch
 
@@ -238,7 +243,13 @@ _ECHOING_OPENCODE = """
 """
 
 
-def _invoke(tmp_path, prompt="hi", **provider_options):
+def _invoke(
+    tmp_path,
+    prompt="hi",
+    stop_on_first_trigger=False,
+    timeout_seconds=30,
+    **provider_options,
+):
     cwd = tmp_path / "run" / "cwd"
     cwd.mkdir(parents=True)
     return OpenCodeProvider().invoke(
@@ -246,8 +257,8 @@ def _invoke(tmp_path, prompt="hi", **provider_options):
         model="",
         cwd=cwd,
         provider_options=provider_options,
-        stop_on_first_trigger=False,
-        timeout_seconds=30,
+        stop_on_first_trigger=stop_on_first_trigger,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -317,3 +328,41 @@ def test_invoke_reports_what_opencode_gave_up_on(
     assert exc_info.type is error
     assert (data if isinstance(data, str) else data["message"]) in str(exc_info.value)
     assert getattr(exc_info.value, "retry_after", None) == retry_after
+
+
+def test_invoke_cuts_a_trigger_run_at_the_first_skill(fake_cli, tmp_path, monkeypatch):
+    """Even before OpenCode has written anything to its database."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    part = {
+        "tool": "skill",
+        "callID": "c1",
+        "state": {"status": "completed", "input": {"name": "demo"}},
+    }
+    event = {"type": "tool_use", "sessionID": "s", "part": part}
+    fake_cli(
+        "opencode",
+        f"import json, time\nprint(json.dumps({event!r}), flush=True)\ntime.sleep(60)",
+    )
+    result = _invoke(tmp_path, stop_on_first_trigger=True, target_skill="demo")
+    assert result.metrics.wall_time_seconds < 30
+    (skill,) = [s for turn in result.trajectory for s in turn.skill_invocations]
+    assert skill.skill_name == "demo"
+
+
+def test_invoke_without_a_session_is_an_error(fake_cli, tmp_path):
+    fake_cli("opencode", "import sys; sys.stderr.write('nothing to do')")
+    with pytest.raises(FrameworkError, match=r"(?s)without emitting.*nothing to do"):
+        _invoke(tmp_path)
+
+
+def test_invoke_keeps_what_was_done_until_a_timeout(fake_cli, tmp_path):
+    goes_on = "    sys.stdout.flush(); import time; time.sleep(60)"
+    fake_cli("opencode", _ECHOING_OPENCODE + goes_on)
+    with pytest.raises(ProviderTimeout) as exc_info:
+        _invoke(
+            tmp_path,
+            timeout_seconds=5,
+            env_overrides={"XDG_DATA_HOME": str(tmp_path / "data")},
+        )
+    partial = exc_info.value.partial_run_result
+    assert "hi" in partial.trajectory[-1].content[0].text

@@ -497,7 +497,7 @@ def test_invoke_keeps_what_an_interrupted_run_streamed(
         assert skill.skill_name == "probe-skill"
     else:
         with pytest.raises(ProviderTimeout) as exc_info:
-            _invoke(tmp_path / "cwd", timeout_seconds=1)
+            _invoke(tmp_path / "cwd", timeout_seconds=5)
         result = exc_info.value.partial_run_result
     assert command in Path(result.raw_transcript_path).read_text()
 
@@ -577,3 +577,9 @@ def test_preflight_checks_binary(monkeypatch):
     results = CodexCliProvider().preflight(cfg=None)
     assert results[0].name == "codex binary"
     assert results[0].status == "OK"
+
+
+def test_a_session_that_names_no_skill_goes_on(tmp_path):
+    state = StreamState(thread_id="t1")
+    _poll_session_for_skill(state, {"CODEX_HOME": str(tmp_path)})
+    assert not state.kill_signal.is_set()

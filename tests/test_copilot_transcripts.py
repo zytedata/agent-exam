@@ -256,3 +256,26 @@ def test_subagents_go_under_the_call_that_spawned_them():
     assert result.metrics.n_tool_calls == 4
     assert result.metrics.tokens.output == 150
     assert result.metrics.turn_count == 2
+
+
+def test_events_that_say_little():
+    """An empty message is no turn, and a call can lack timestamps."""
+    state = StreamState()
+    untimed = {
+        "type": "tool.execution_complete",
+        "data": {"toolCallId": "c1", "success": True, "result": {"content": "ok"}},
+    }
+    for event in (
+        _event("session.tools_updated", model="first"),
+        _event("session.tools_updated", model="second"),
+        _event("user.message", content="hi"),
+        _event("user.message", content=""),
+        _message(_request("c1", "bash", command="ls")),
+        untimed,
+    ):
+        _dispatch(json.dumps(event), state)
+    result = build_run_result(state, 1.0, user_prompt="hi")
+    assert result.model == "first"
+    assert [turn.role for turn in result.trajectory] == ["user", "assistant"]
+    (call,) = iter_tool_calls(result.trajectory)
+    assert (call.status, call.result, call.duration_ms) == ("ok", "ok", None)

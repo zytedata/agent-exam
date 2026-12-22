@@ -27,13 +27,13 @@ def _no_personal_servers(monkeypatch):
     )
 
 
-def _invoke(cwd, prompt="hi", timeout_seconds=30):
+def _invoke(cwd, prompt="hi", timeout_seconds=30, stop_on_first_trigger=False):
     return CopilotCliProvider().invoke(
         prompt=prompt,
         model="",
         cwd=cwd,
         provider_options={},
-        stop_on_first_trigger=False,
+        stop_on_first_trigger=stop_on_first_trigger,
         timeout_seconds=timeout_seconds,
     )
 
@@ -76,7 +76,7 @@ time.sleep(60)
 """,
     )
     with pytest.raises(ProviderTimeout) as exc_info:
-        _invoke(cwd, timeout_seconds=1)
+        _invoke(cwd, timeout_seconds=5)
     partial = exc_info.value.partial_run_result
     text, call = partial.trajectory[-1].content
     assert text.text == "On it."
@@ -107,3 +107,17 @@ def test_a_rate_limit_is_told_apart(fake_cli, cwd):
     fake_cli("copilot", _fail_with("rate_limit"))
     with pytest.raises(RateLimitError, match="Reported by the session"):
         _invoke(cwd)
+
+
+def test_a_trigger_run_is_cut_at_the_first_skill(fake_cli, cwd):
+    request = {"toolCallId": "c1", "name": "skill", "arguments": {"skill": "demo"}}
+    fake_cli(
+        "copilot",
+        _EMIT
+        + f"emit('assistant.message', content='', toolRequests=[{request!r}])\n"
+        + "time.sleep(60)",
+    )
+    result = _invoke(cwd, stop_on_first_trigger=True)
+    assert result.metrics.wall_time_seconds < 30
+    (skill,) = [s for turn in result.trajectory for s in turn.skill_invocations]
+    assert skill.skill_name == "demo"

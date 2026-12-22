@@ -61,6 +61,9 @@ def test_skipped_without_a_listing(tmp_path):
         == "WARN"
     )
     assert skill_descriptions_in_session(None, ["alpha"]).status == "WARN"
+    transcript = tmp_path / "other.jsonl"
+    transcript.write_text('{"type": "user"}\n')
+    assert skill_descriptions_in_session(transcript, ["alpha"]).status == "WARN"
 
 
 def test_skills_the_run_left_out_are_not_missed(tmp_path):

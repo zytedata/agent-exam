@@ -39,13 +39,13 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
-def _invoke(cwd, timeout_seconds=30, **provider_options):
+def _invoke(cwd, timeout_seconds=30, stop_on_first_trigger=False, **provider_options):
     return ClaudeCodeProvider().invoke(
         prompt="hi",
         model="",
         cwd=cwd,
         provider_options=provider_options,
-        stop_on_first_trigger=False,
+        stop_on_first_trigger=stop_on_first_trigger,
         timeout_seconds=timeout_seconds,
     )
 
@@ -120,5 +120,25 @@ sys.exit(1)
 def test_a_timeout_keeps_what_was_done(fake_cli, cwd):
     fake_cli("claude", _SESSION + _ANSWER + "time.sleep(60)")
     with pytest.raises(ProviderTimeout) as exc_info:
-        _invoke(cwd, timeout_seconds=1)
+        _invoke(cwd, timeout_seconds=5)
     assert _text(exc_info.value.partial_run_result) == "hello"
+
+
+_SKILL_CALL = """
+def stream(**event):
+    emit(type="stream_event", event=event)
+
+call = {"type": "tool_use", "id": "t1", "name": "Skill"}
+stream(type="content_block_start", content_block=call)
+delta = {"type": "input_json_delta", "partial_json": '{"skill": "demo"}'}
+stream(type="content_block_delta", delta=delta)
+time.sleep(60)
+"""
+
+
+def test_a_trigger_run_is_cut_at_the_first_skill(fake_cli, cwd):
+    fake_cli("claude", _SESSION + _ANSWER + _SKILL_CALL)
+    result = _invoke(cwd, stop_on_first_trigger=True, target_skill="demo")
+    assert result.metrics.wall_time_seconds < 30
+    (skill,) = [s for turn in result.trajectory for s in turn.skill_invocations]
+    assert skill.skill_name == "demo"

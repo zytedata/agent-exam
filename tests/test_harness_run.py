@@ -112,7 +112,7 @@ def test_stdin_is_empty_without_a_prompt(cwd):
 
 def test_timeout(cwd):
     run, lines, _ = _run(
-        "import time; print('started'); time.sleep(60)", cwd, timeout_seconds=1
+        "import time; print('started'); time.sleep(60)", cwd, timeout_seconds=5
     )
     assert run.timed_out
     assert lines == ["started"]

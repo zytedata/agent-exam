@@ -188,6 +188,7 @@ def test_rejection_detector_patterns():
     from agent_exam.providers.claude_code.transcripts import (
         _is_harness_rejection,
         _is_permission_denial,
+        classify_tool_error,
     )
 
     # Exact shape emitted when a required parameter is missing.
@@ -197,6 +198,7 @@ def test_rejection_detector_patterns():
         "</tool_use_error>"
     )
     assert _is_harness_rejection(msg)
+    assert classify_tool_error(msg) == "rejected"
     # Should NOT be classified as a permission denial — different concept.
     assert not _is_permission_denial(msg)
 

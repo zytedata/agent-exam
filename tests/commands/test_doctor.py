@@ -9,9 +9,12 @@ but verify provider.preflight is called and its output rendered.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from textwrap import dedent
 from typing import TYPE_CHECKING
+
+import pytest
 
 from agent_exam.commands import doctor
 from agent_exam.providers import PROVIDERS, DummyProvider
@@ -532,6 +535,32 @@ def test_hermetic_finds_the_phrase_as_json_spells_it(tmp_path, monkeypatch):
     result = hermetic_check(tr)
     assert result.status == "WARN"
     assert "note.md" in result.hint
+
+
+def test_hermetic_when_the_session_lacks_the_phrase(tmp_path, monkeypatch):
+    memory_dir = tmp_path / "projects" / "-some-proj" / "memory"
+    memory_dir.mkdir(parents=True)
+    phrase = "A distinctive sentinel phrase long enough to be unique."
+    (memory_dir / "older.md").write_text(phrase)
+    # The newest note has no line to go by.
+    (memory_dir / "newer.md").write_text("# Title\n\nToo short\n")
+    os.utime(memory_dir / "older.md", (1, 1))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+
+    clean = [{"type": "user", "message": {"content": "hi"}}]
+    assert hermetic_check(_write_transcript(tmp_path, clean)).status == "OK"
+    leak = [{"type": "user", "message": {"content": phrase}}]
+    result = hermetic_check(_write_transcript(tmp_path, leak))
+    assert result.status == "WARN"
+    assert "older.md" in result.hint
+
+
+def test_a_harness_with_nothing_to_check():
+    provider = Provider()
+    with pytest.raises(NotImplementedError):
+        provider.invoke("x", "", None, {}, False, 1)
+    assert provider.preflight(None) == []
+    assert provider.probe_checks(None, None) == []
 
 
 def test_hermetic_skipped_when_transcript_missing():
