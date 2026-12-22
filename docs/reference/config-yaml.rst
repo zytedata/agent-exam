@@ -190,11 +190,15 @@ Common fields
 
 Codex runs with fixed headless defaults: ``--ask-for-approval never``,
 ``--ignore-user-config``, ``--ignore-rules``, and the ``workspace-write``
-sandbox. Two things worth knowing:
+sandbox. Three things worth knowing:
 
 - ``--ignore-user-config`` does not remove Codex's user-level skill roots, so
   the provider warns when skills under :file:`$CODEX_HOME/skills` or
   :file:`~/.agents/skills` clash with the staged ones.
+
+- A task with MCP servers or ``prefix_rules`` runs under a ``CODEX_HOME`` of its
+  own. All it shares with yours is the login, :file:`auth.json`, and the
+  variables in :file:`.env`.
 
 - Codex session files are what completed-run transcripts are built from. The
   stdout stream drives real-time trigger detection, but it can omit tool calls
