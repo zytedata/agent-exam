@@ -230,6 +230,12 @@ def test_unusable_settings_do_not_stop_a_run(pi, cwd, settings):
     assert json.loads(pi.seen["files"]["settings.json"]) == {}
 
 
+def test_the_agent_dir_is_where_the_run_cleans_up(pi, cwd):
+    """A worker that is told to stop exits without removing it."""
+    _invoke(cwd)
+    assert Path(pi.seen["agent_dir"]).parent == cwd.parent
+
+
 def test_the_agent_dir_is_copied_where_links_need_a_privilege(pi, cwd, monkeypatch):
     """As they do on Windows."""
 

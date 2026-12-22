@@ -78,7 +78,9 @@ class PiProvider(Provider):
             state.watch_for_trigger(provider_options)
 
         with staged_agent_dir(
-            developer_agent_dir(env), provider_options.get("mcp_config_path")
+            developer_agent_dir(env),
+            provider_options.get("mcp_config_path"),
+            parent=cwd.parent,
         ) as agent_dir:
             env[AGENT_DIR_VAR] = str(agent_dir)
             run = run_harness(

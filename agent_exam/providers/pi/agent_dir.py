@@ -31,7 +31,9 @@ def developer_agent_dir(env: Mapping[str, str]) -> Path:
 
 
 @contextlib.contextmanager
-def staged_agent_dir(source: Path, mcp_config: Path | None = None) -> Iterator[Path]:
+def staged_agent_dir(
+    source: Path, mcp_config: Path | None = None, parent: Path | None = None
+) -> Iterator[Path]:
     """Yield an agent directory holding only what a trial needs from *source*.
 
     Everything else pi reads from there shapes the agent's behavior —
@@ -39,9 +41,10 @@ def staged_agent_dir(source: Path, mcp_config: Path | None = None) -> Iterator[P
     and would make a run depend on whose machine it is on. The default model
     is the exception: a run that names none is meant to get it.
 
-    *mcp_config* becomes the directory's :file:`mcp.json`.
+    *mcp_config* becomes the directory's :file:`mcp.json`. It is made in
+    *parent*, which a run removes even if it had to end this process.
     """
-    staged = Path(tempfile.mkdtemp())
+    staged = Path(tempfile.mkdtemp(dir=parent))
     try:
         for name in _SHARED_ENTRIES:
             if (source / name).exists():
