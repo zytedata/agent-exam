@@ -118,6 +118,10 @@ def _show_run_summary(evals_dir: Path, data: RunData, report) -> None:
         f"Started:   {rj.get('started_at', '')}  (duration {fmt_wall(dur) if dur else '—'})",
         f"Report:    {_fmt_report_line(data, report, report.attempts)}",
     ]
+    if data.shortfall:
+        # What a harness had to say can go on for many lines.
+        reason = rj["incomplete"]["reason"].partition("\n")[0]
+        header_lines.append(f"Cut short: {data.shortfall} finished ({reason})")
     click.echo("\n".join(header_lines))
     click.echo("")
 

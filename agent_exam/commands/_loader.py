@@ -47,6 +47,14 @@ class RunData:
         return self.run_json.get("config", {}).get("provider") or ""
 
     @property
+    def shortfall(self) -> str:
+        """How far a run that was cut short got; empty for one that was not."""
+        cut = self.run_json.get("incomplete")
+        if not cut:
+            return ""
+        return f"{cut['attempts_finished']} of {cut['attempts_planned']} attempts"
+
+    @property
     def latest_report(self) -> Report | None:
         """The newest report, completed with the newest verdict of each attempt
         it did not grade: a rescore of one task says nothing of the others.

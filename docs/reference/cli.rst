@@ -19,7 +19,7 @@ Suite spec
 Run-id aliases
     ``show``, ``diff`` and ``rescore`` all accept ``latest`` (the most recent
     run) and ``prev`` (the one before it) in place of a run id. A run that was
-    interrupted before it wrote its :file:`run.json` does not count for either.
+    killed before it wrote its :file:`run.json` does not count for either.
 
 A bare ``agent-exam`` prints help. A first positional argument that is not a
 reserved verb is treated as a suite spec and dispatched to ``run``, so
@@ -100,7 +100,9 @@ and so does ``config.tasks_excluded_by_tag`` in the run's :file:`run.json`.
 
 One row per run, newest first: run id, age, mode (``run``, ``without-skill``,
 ``no-skills`` or ``no-mcp``), the pass/fail/known-issue/timeout tally, total
-cost and duration.
+cost and duration. A run that was cut short, by an interrupt or an exhausted
+rate limit, has the number of attempts it finished next to its duration;
+``incomplete`` in its :file:`run.json` holds the reason.
 
 ``--limit <int>``
     Maximum rows to show. Defaults to 20.

@@ -53,6 +53,18 @@ def test_run_summary(tmp_path, capsys):
     assert f"Inspect:   uv run agent-exam show {NEW}::s::a\n" in out
 
 
+def test_a_run_that_was_cut_short_says_so(tmp_path, capsys):
+    cut = {
+        "reason": "out of quota\nstderr tail:\n...",
+        "attempts_planned": 3,
+        "attempts_finished": 1,
+    }
+    write_run(tmp_path, NEW, entry(), incomplete=cut)
+    assert show.run(tmp_path, "latest") == 0
+    out = capsys.readouterr().out
+    assert "\nCut short: 1 of 3 attempts finished (out of quota)\n" in out
+
+
 def test_a_partial_rescore_leaves_the_other_attempts_in_view(tmp_path, capsys):
     failed = assertion("judge", "x", passed=False)
     entries = [entry("a", 1, "fail", failed), entry("b", 1, "fail", failed)]

@@ -42,7 +42,8 @@ def run(evals_dir: Path, limit: int = 20) -> int:
                 data.run_json.get("run_mode", "?"),
                 f"{pfe['pass']}/{pfe['fail']}/{pfe['known']}/{pfe['other']}",
                 fmt_cost(cost),
-                _fmt_dur(dur),
+                _fmt_dur(dur)
+                + (f" (cut short: {data.shortfall})" if data.shortfall else ""),
             ]
         )
     click.echo(render_table(rows, header))

@@ -40,3 +40,10 @@ def test_runs(tmp_path, capsys):
     assert listed[2][-1].startswith("(unreadable: run.json missing")
     assert listed[3][2:] == ["run", "0/0/0/0", "?", "30.0s"]
     assert rows(limit=1) == listed[:1]
+
+
+def test_a_run_that_was_cut_short_says_so(tmp_path, capsys):
+    cut = {"reason": "interrupted", "attempts_planned": 3, "attempts_finished": 1}
+    write_run(tmp_path, "run-2026-04-23-1500", entry(), incomplete=cut)
+    assert runs.run(tmp_path) == 0
+    assert "30.0s (cut short: 1 of 3 attempts)" in capsys.readouterr().out

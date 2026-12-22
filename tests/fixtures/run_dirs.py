@@ -111,6 +111,7 @@ def write_run(
     *entries: dict,
     mode: str = "run",
     provider: str = "claude_code",
+    incomplete: dict | None = None,
     **attempt: Any,
 ) -> RunPaths:
     """A finished run with *entries* in its report, named for the run's own
@@ -125,6 +126,7 @@ def write_run(
             "run_mode": mode,
             "started_at": "2026-04-23T14:00:00Z",
             "finished_at": "2026-04-23T14:00:30Z",
+            "incomplete": incomplete,
             "config": {"provider": provider, "models": [attempt.get("model", "haiku")]},
         },
     )
