@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +15,7 @@ import click
 from . import run_modes
 from ._validate import reject_unknown_keys
 from .artifacts import RunPaths
+from .clock import report_timestamp, utc_now_iso
 from .errors import RateLimitExhausted, UsageError
 from .hooks import call_pre_run_hook
 from .ids import new_run_id
@@ -86,14 +86,6 @@ class RunRequest:
         """True when the run withholds something the suite is meant to have,
         so its verdicts describe a counterfactual rather than a regression."""
         return self.skills_withheld or self.no_mcp
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _report_timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
 
 
 def _format_run_json(
@@ -426,7 +418,7 @@ def run(cfg: Config, req: RunRequest) -> int:
         cfg, req, provider, paths, skills_excluded=skills_to_exclude
     )
 
-    run_started = _utc_now_iso()
+    run_started = utc_now_iso()
     if req.no_skills:
         run_mode = run_modes.NO_SKILLS
     elif req.without_skill:
@@ -578,9 +570,9 @@ def run(cfg: Config, req: RunRequest) -> int:
         if req.cleanup_tmp_root:
             shutil.rmtree(run_tmp_root, ignore_errors=True)
 
-    run_finished = _utc_now_iso()
+    run_finished = utc_now_iso()
     attempt_reports.sort(key=lambda a: (a.suite, a.task, a.attempt))
-    report_ts = _report_timestamp()
+    report_ts = report_timestamp()
     write_json(
         paths.report_file(report_ts),
         report_to_dict(run_started, run_finished, scope=None, attempts=attempt_reports),

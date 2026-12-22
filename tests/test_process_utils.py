@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import subprocess
+import time
 
 import pytest
 
-from agent_exam.providers.process_utils import wait_or_terminate
+from agent_exam.providers.process_utils import kill_if_orphaned, wait_or_terminate
 
 
 class _InterruptOnce:
@@ -57,3 +58,32 @@ def test_wait_or_terminate_kills_and_reraises_on_interrupt():
         if process.poll() is None:
             process.kill()
             process.wait(timeout=10)
+
+
+def test_orphan_watchdog_kills_the_harness_when_parent_dies():
+    process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    calls = {"n": 0}
+
+    def fake_getppid() -> int:
+        calls["n"] += 1
+        return 100 if calls["n"] == 1 else 1  # reparented after first check
+
+    stop = kill_if_orphaned(process, poll_interval=0.01, getppid=fake_getppid)
+    try:
+        assert process.wait(timeout=10) != 0
+    finally:
+        stop.set()
+        if process.poll() is None:
+            process.kill()
+
+
+def test_orphan_watchdog_stays_quiet_while_parent_lives():
+    process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    stop = kill_if_orphaned(process, poll_interval=0.01, getppid=lambda: 100)
+    try:
+        time.sleep(0.1)
+        assert process.poll() is None  # untouched
+    finally:
+        stop.set()
+        process.kill()
+        process.wait(timeout=10)

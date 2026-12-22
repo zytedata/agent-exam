@@ -9,6 +9,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    create_model,
     field_validator,
     model_validator,
 )
@@ -26,20 +27,14 @@ from ._validate import (
 )
 from .assertions._shared import McpToolConfig
 from .errors import UsageError
-from .providers.claude_code.provider import ClaudeCodeTaskConfig
-from .providers.codex_cli.provider import CodexCliTaskConfig
-from .providers.copilot_cli.provider import CopilotCliTaskConfig
-from .providers.dummy import DummyTaskConfig
-from .providers.opencode.provider import OpenCodeTaskConfig
+from .providers import PROVIDERS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
 # Recognized provider/harness sections in a task YAML. Each provider
 # owns the schema for its own section via `Provider.task_config_model`.
-KNOWN_PROVIDER_NAMES = frozenset(
-    {"claude_code", "dummy", "opencode", "copilot_cli", "codex_cli"}
-)
+KNOWN_PROVIDER_NAMES = frozenset(PROVIDERS)
 
 # Meta-keys allowed alongside an assertion type key in a YAML list item.
 # (Assertion entries aren't a fixed-shape pydantic model — the type-as-key
@@ -143,7 +138,19 @@ class _Setup(_StrictModel):
         }
 
 
-class _TaskCommonModel(_StrictModel):
+_ProviderSections: type[_StrictModel] = create_model(
+    "_ProviderSections",
+    __base__=_StrictModel,
+    **{
+        name: (cls.task_config_model | None, None)  # type: ignore[operator]
+        for name, cls in PROVIDERS.items()
+    },
+)
+"""One optional section per harness, each validated by the harness's own
+model."""
+
+
+class _TaskCommonModel(_ProviderSections, _StrictModel):  # type: ignore[misc, valid-type]
     """Fields shared by both task kinds."""
 
     description: str | None = None
@@ -152,14 +159,6 @@ class _TaskCommonModel(_StrictModel):
     concurrency_group: str | None = None
     tags: list[str] = Field(default_factory=list)
     mcp_servers: list[str] | None = None
-    # Provider task-config sections — each provider owns its own schema
-    # (`<Provider>.task_config_model`). Pydantic validates each present
-    # section directly when constructing the Task model.
-    claude_code: ClaudeCodeTaskConfig | None = None
-    codex_cli: CodexCliTaskConfig | None = None
-    opencode: OpenCodeTaskConfig | None = None
-    copilot_cli: CopilotCliTaskConfig | None = None
-    dummy: DummyTaskConfig | None = None
 
     def _provider_configs(self) -> dict[str, Any]:
         """Build the {name: typed-model} dict the runtime expects,

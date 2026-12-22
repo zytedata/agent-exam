@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -13,7 +11,6 @@ from agent_exam.providers.codex_cli.provider import (
     CodexCliProvider,
     CodexCliTaskConfig,
     _render_prefix_rules,
-    _start_orphan_watchdog,
 )
 
 
@@ -301,7 +298,7 @@ def test_invoke_failure_reports_stream_errors_and_preserves_raw(monkeypatch, tmp
     cwd.mkdir(parents=True)
 
     with pytest.raises(FrameworkError) as exc_info:
-        CodexCliProvider()._invoke_once(
+        CodexCliProvider().invoke(
             prompt="x",
             model="",
             cwd=cwd,
@@ -321,35 +318,6 @@ def test_invoke_failure_reports_stream_errors_and_preserves_raw(monkeypatch, tmp
     assert Path(preserved).is_file()
     assert '"usage limit"' not in preserved  # path, not the message
     assert "usage limit" in Path(preserved).read_text()
-
-
-def test_orphan_watchdog_kills_codex_when_parent_dies():
-    process = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    calls = {"n": 0}
-
-    def fake_getppid() -> int:
-        calls["n"] += 1
-        return 100 if calls["n"] == 1 else 1  # reparented after first check
-
-    stop = _start_orphan_watchdog(process, poll_interval=0.01, getppid=fake_getppid)
-    try:
-        assert process.wait(timeout=10) != 0
-    finally:
-        stop.set()
-        if process.poll() is None:
-            process.kill()
-
-
-def test_orphan_watchdog_stays_quiet_while_parent_lives():
-    process = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    stop = _start_orphan_watchdog(process, poll_interval=0.01, getppid=lambda: 100)
-    try:
-        time.sleep(0.1)
-        assert process.poll() is None  # untouched
-    finally:
-        stop.set()
-        process.kill()
-        process.wait(timeout=10)
 
 
 def test_preflight_checks_binary(monkeypatch):

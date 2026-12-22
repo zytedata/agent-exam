@@ -1,42 +1,35 @@
 from __future__ import annotations
 
-import contextlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, field_validator
 
 from ..._models import _StrictModel
 from ...config import McpHttpServer
-from ...errors import FrameworkError, ProviderTimeout, UsageError
+from ...errors import FrameworkError, UsageError
 from ...mcp import resolve_servers
-from ...ratelimit import with_retries
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..process_utils import terminate_tree, wait_or_terminate
+from ..harness_run import raw_stream_path, run_harness, timeout_error
 from .hermetic_skills import stage_skills_into
 from .paths import codex_home
 from .stream_parser import (
     StreamState,
-    drain_stderr,
     drain_stream,
     stream_error_messages,
     strip_path_alias_warning,
 )
 from .transcripts import build_run_result, find_session_explicit_skill_invocation
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 RuleDecision = Literal["allow", "prompt", "forbidden"]
@@ -118,26 +111,6 @@ class CodexCliProvider(Provider):
         stop_on_first_trigger: bool,
         timeout_seconds: int,
     ) -> RunResult:
-        return with_retries(
-            lambda: self._invoke_once(
-                prompt,
-                model,
-                cwd,
-                provider_options,
-                stop_on_first_trigger,
-                timeout_seconds,
-            )
-        )
-
-    def _invoke_once(
-        self,
-        prompt: str,
-        model: str,
-        cwd: Path,
-        provider_options: dict,
-        stop_on_first_trigger: bool,
-        timeout_seconds: int,
-    ) -> RunResult:
         provider_options = self._prepare_prefix_rules(cwd, provider_options)
         cmd = self._build_cmd(prompt, model, cwd, provider_options)
         env_overrides = provider_options.get("env_overrides")
@@ -149,86 +122,34 @@ class CodexCliProvider(Provider):
             env_overrides = {**(env_overrides or {}), "CODEX_HOME": staged_home}
         env = build_child_env(env_overrides)
 
-        cwd_abs = cwd.resolve()
-        raw_dir = cwd_abs.parent / ".raw_streams" / cwd_abs.name
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        raw_path = raw_dir / f"stream_{uuid.uuid4().hex[:8]}.jsonl"
-        raw_fh = raw_path.open("wb")
-
-        started = time.time()
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            cwd=str(cwd_abs),
-            env=env,
-            start_new_session=True,
-        )
-        watchdog_stop = _start_orphan_watchdog(process)
-
+        cwd = cwd.resolve()
+        raw_path = raw_stream_path(cwd)
         state = StreamState()
         if stop_on_first_trigger:
-            state.skill_detection_enabled = True
-            state.target_tool = provider_options.get("target_tool")
-            state.negative_trigger_mode = bool(provider_options.get("negative_trigger"))
-
-        t_out = threading.Thread(
-            target=drain_stream, args=(process.stdout, state, raw_fh), daemon=True
+            state.watch_for_trigger(provider_options)
+        run = run_harness(
+            cmd,
+            cwd=cwd,
+            env=env,
+            state=state,
+            drain_stdout=partial(drain_stream, state=state, raw_path=raw_path),
+            timeout_seconds=timeout_seconds,
+            poll=partial(_poll_session_for_skill, state, env),
         )
-        t_err = threading.Thread(
-            target=drain_stderr, args=(process.stderr, state), daemon=True
+        load = partial(
+            build_run_result,
+            state,
+            wall_time_seconds=run.wall_time,
+            stream_detected_skill=state.detected_skill,
+            stream_detected_tool=state.detected_tool,
+            raw_transcript_path=raw_path,
+            user_prompt=prompt,
+            model=model,
+            env=env,
         )
-        t_out.start()
-        t_err.start()
-
-        timed_out = False
-        killed_on_skill = False
-        if stop_on_first_trigger:
-            killed_on_skill, timed_out = self._wait_with_skill_kill(
-                process, state, timeout_seconds, env=env
-            )
-        else:
-            timed_out = wait_or_terminate(process, timeout_seconds)
-
-        wall_time = time.time() - started
-        watchdog_stop.set()
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        if t_out.is_alive():
-            # A background grandchild process can inherit codex's stdout
-            # and keep the pipe open past codex's own exit, leaving the
-            # drain thread blocked in a read that will never see EOF.
-            # Close the read end so it unblocks with an error instead of
-            # leaking a thread that writes to raw_fh after we close it.
-            with contextlib.suppress(OSError):
-                process.stdout.close()
-            t_out.join(timeout=2)
-        raw_fh.close()
-
-        if timed_out:
-            partial = None
-            try:
-                partial = build_run_result(
-                    state,
-                    wall_time_seconds=wall_time,
-                    user_prompt=prompt,
-                    raw_transcript_path=raw_path,
-                    model=model,
-                    env=env,
-                )
-            except Exception:
-                partial = None
-            raise ProviderTimeout(
-                f"codex exec timed out after {timeout_seconds}s "
-                f"(thread_id={state.thread_id})",
-                partial_run_result=partial,
-            )
-
-        if process.returncode != 0 and not killed_on_skill:
-            stderr_tail = strip_path_alias_warning(
-                bytes(state.stderr_tail).decode("utf-8", errors="replace")
-            ).strip()
+        if run.timed_out:
+            raise timeout_error("codex exec", timeout_seconds, load)
+        if run.failed:
             # The reason for a fatal exit (auth failure, usage limit, …)
             # arrives as error events on the JSON stream; stderr is
             # typically just noise. Quote the stream errors, and rescue
@@ -237,23 +158,12 @@ class CodexCliProvider(Provider):
             stream_errors = "; ".join(stream_error_messages(state.events)[-3:])
             preserved = _preserve_failed_stream(raw_path)
             raise FrameworkError(
-                f"codex exec exited with {process.returncode}. "
+                f"codex exec exited with {run.returncode}. "
                 f"stream errors: {stream_errors or '(none)'}\n"
                 f"raw stream preserved at: {preserved}\n"
-                f"stderr tail:\n{stderr_tail[-1024:]}"
+                f"stderr tail:\n{strip_path_alias_warning(state.stderr_text())}"
             )
-
-        return build_run_result(
-            state,
-            wall_time_seconds=wall_time,
-            stream_detected_skill=state.detected_skill,
-            stream_detected_tool=state.detected_tool,
-            raw_transcript_path=raw_path,
-            user_prompt=prompt,
-            model=model,
-            allow_minimal_trigger_result=killed_on_skill,
-            env=env,
-        )
+        return load()
 
     def _build_cmd(
         self, prompt: str, model: str, cwd: Path, provider_options: dict
@@ -396,44 +306,6 @@ class CodexCliProvider(Provider):
         prepared["ignore_rules"] = False
         prepared["trust_project_config"] = True
         return prepared
-
-    def _wait_with_skill_kill(
-        self,
-        process: subprocess.Popen,
-        state: StreamState,
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> tuple[bool, bool]:
-        deadline = time.time() + timeout_seconds
-        next_session_poll = 0.0
-        try:
-            while True:
-                if process.poll() is not None:
-                    return False, False
-                if state.kill_signal.wait(timeout=0.05):
-                    terminate_tree(process, sigterm_timeout=1.0)
-                    return True, False
-                now = time.time()
-                if (
-                    state.thread_id
-                    and state.detected_skill is None
-                    and now >= next_session_poll
-                ):
-                    next_session_poll = now + 0.25
-                    inv = find_session_explicit_skill_invocation(
-                        state.thread_id, env=env
-                    )
-                    if inv is not None:
-                        state.detected_skill = inv
-                        state.kill_signal.set()
-                        terminate_tree(process, sigterm_timeout=1.0)
-                        return True, False
-                if now >= deadline:
-                    terminate_tree(process)
-                    return False, True
-        except BaseException:
-            terminate_tree(process, sigterm_timeout=0)
-            raise
 
     def get_global_skills(self) -> list[str]:
         from ..skill_staging import discover_skills
@@ -636,34 +508,17 @@ def _toml_value(value: Any) -> str:
     )
 
 
-def _start_orphan_watchdog(
-    process: subprocess.Popen,
-    poll_interval: float = 1.0,
-    getppid: Callable[[], int] = os.getppid,
-) -> threading.Event:
-    """Kill the codex process tree if our own parent process dies.
-
-    Pool workers survive a SIGKILL of the main agent-exam process, so
-    without this an in-flight codex agent keeps running (and e.g. keeps
-    deploying to Scrapy Cloud) with nobody left to score or stop it. A
-    reparent (getppid() changes — to launchd/init or a subreaper) is the
-    portable death signal on macOS, which has no PR_SET_PDEATHSIG.
-
-    Returns an Event; set it to stop the watchdog once the process has
-    been waited on (avoids a stray poll racing a reused pid).
-    """
-    initial_ppid = getppid()
-    stop = threading.Event()
-
-    def watch() -> None:
-        while not stop.is_set() and process.poll() is None:
-            if getppid() != initial_ppid:
-                terminate_tree(process, sigterm_timeout=2.0)
-                return
-            stop.wait(poll_interval)
-
-    threading.Thread(target=watch, daemon=True).start()
-    return stop
+def _poll_session_for_skill(state: StreamState, env: dict[str, str]) -> None:
+    """Settle a trigger run on a skill the prompt itself selected, which only
+    the session transcript records."""
+    now = time.monotonic()
+    if not state.thread_id or state.detected_skill or now < state.next_session_poll:
+        return
+    state.next_session_poll = now + 0.25
+    skill = find_session_explicit_skill_invocation(state.thread_id, env=env)
+    if skill is not None:
+        state.detected_skill = skill
+        state.kill_signal.set()
 
 
 def _preserve_failed_stream(raw_path: Path) -> Path:

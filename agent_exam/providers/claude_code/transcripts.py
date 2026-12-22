@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 from claude_measure_usage.metrics import model_aware_cost_breakdown
 from claude_measure_usage.parse import (
@@ -225,6 +226,17 @@ def _is_harness_rejection(result_str: str) -> bool:
     return any(p in low for p in _REJECTION_PATTERNS)
 
 
+def classify_tool_error(
+    result: str,
+) -> Literal["error", "permission_denied", "rejected"]:
+    """See `Provider.classify_tool_error`."""
+    if _is_permission_denial(result):
+        return "permission_denied"
+    if _is_harness_rejection(result):
+        return "rejected"
+    return "error"
+
+
 def _block_from_content(
     block: dict,
     tool_results: dict[str, dict],
@@ -246,15 +258,9 @@ def _block_from_content(
             duration_ms: int | None = None
         else:
             result_str = result_info["result"]
-            if result_info["is_error"]:
-                if _is_permission_denial(result_str):
-                    status = "permission_denied"
-                elif _is_harness_rejection(result_str):
-                    status = "rejected"
-                else:
-                    status = "error"
-            else:
-                status = "ok"
+            status = (
+                classify_tool_error(result_str) if result_info["is_error"] else "ok"
+            )
             if turn_ts is not None and result_info["ts"] is not None:
                 duration_ms = int(max(0.0, result_info["ts"] - turn_ts) * 1000)
             else:

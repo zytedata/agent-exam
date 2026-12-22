@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-import io
 import json
 import posixpath
 import re
 import shlex
-import threading
-from collections import deque
 from dataclasses import dataclass, field
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 from ...mcp import join_canonical_tool_name, settles_tool_trigger
 from ...schemas import SkillInvocation
+from ..harness_run import HarnessState, iter_lines
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _SKILL_PATH_RE = re.compile(
     r"(?:^|/)(?:\.agents/)?skills/(?P<name>[^/\s\"']+)/SKILL\.md$"
@@ -32,48 +33,31 @@ _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state filled by the Codex JSONL reader thread."""
+class StreamState(HarnessState):
+    """What the reader thread learns from Codex's event stream."""
 
     thread_id: str | None = None
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
     events: list[dict] = field(default_factory=list)
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_output_tokens: int = 0
 
-    skill_detection_enabled: bool = False
     detected_skill: SkillInvocation | None = None
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-    negative_trigger_mode: bool = False
-
-    # Tool-targeted trigger: the canonical name of the tool the run is cut
-    # on. `detected_tool` holds the spelling Codex's session transcript
-    # uses for it.
-    target_tool: str | None = None
+    # The tool a tool-target run was cut on, as the session transcript spells
+    # it.
     detected_tool: str | None = None
+    # When to look at the session transcript for a skill again.
+    next_session_poll: float = 0.0
 
 
 def drain_stream(
-    stdout: IO[bytes],
-    state: StreamState,
-    raw_out: IO[bytes] | None = None,
+    stdout: IO[bytes], state: StreamState, raw_path: Path | None = None
 ) -> None:
-    """Read Codex `exec --json` JSONL events from stdout."""
-    for raw_line in io.TextIOWrapper(stdout, encoding="utf-8", errors="replace"):
-        line = raw_line.rstrip("\n")
-        if raw_out is not None:
-            try:
-                raw_out.write((line + "\n").encode())
-            except ValueError:
-                # Parent gave up waiting on this thread and closed the
-                # raw-stream file (see provider._invoke_once); drop the
-                # rest of the raw transcript rather than crashing the
-                # thread.
-                raw_out = None
-        if line.strip():
-            _dispatch(line, state)
+    """Read the JSONL events of *stdout* into *state*, keeping a verbatim copy
+    at *raw_path*."""
+    for line in iter_lines(stdout, raw_path):
+        _dispatch(line, state)
 
 
 # codex declines to install its helper binaries when CODEX_HOME sits in a
@@ -81,17 +65,6 @@ def drain_stream(
 # carrying on regardless. Keeping it out of the tail leaves that for
 # whatever went wrong.
 _PATH_ALIAS_WARNING = "could not create PATH aliases"
-
-
-def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
-    # Reads raw chunks, not text lines, so a diagnostic written without a
-    # trailing newline still lands in stderr_tail as soon as it arrives,
-    # instead of waiting on a newline a hung child may never write.
-    while True:
-        chunk = stderr.read1(4096)
-        if not chunk:
-            break
-        state.stderr_tail.extend(chunk)
 
 
 def strip_path_alias_warning(text: str) -> str:

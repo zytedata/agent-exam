@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from ..providers import get_provider
 from ..providers.base import Provider
+from ..ratelimit import with_retries
 from ..schemas import TextBlock
 
 if TYPE_CHECKING:
@@ -78,13 +79,15 @@ def _last_assistant_text(turns) -> str:
 def call_judge(jc: JudgeCall, prompt: str) -> str:
     """Invoke the judge, return the last assistant turn's text."""
     with tempfile.TemporaryDirectory(prefix="agent-exam-judge-") as tmp:
-        run_result = jc.provider.invoke(
-            prompt=prompt,
-            model=jc.judge_model,
-            cwd=Path(tmp),
-            provider_options=jc.provider_options,
-            stop_on_first_trigger=False,
-            timeout_seconds=jc.timeout_seconds,
+        run_result = with_retries(
+            lambda: jc.provider.invoke(
+                prompt=prompt,
+                model=jc.judge_model,
+                cwd=Path(tmp),
+                provider_options=jc.provider_options,
+                stop_on_first_trigger=False,
+                timeout_seconds=jc.timeout_seconds,
+            )
         )
     return _last_assistant_text(run_result.trajectory)
 
@@ -114,12 +117,14 @@ def call_judge_agent(jc: JudgeCall, prompt: str, attempt_cwd: Path) -> str:
             shutil.copytree(attempt_cwd, judge_cwd, symlinks=False)
         else:
             judge_cwd.mkdir()
-        run_result = jc.provider.invoke(
-            prompt=prompt,
-            model=jc.judge_model,
-            cwd=judge_cwd,
-            provider_options=options,
-            stop_on_first_trigger=False,
-            timeout_seconds=jc.agent_timeout_seconds,
+        run_result = with_retries(
+            lambda: jc.provider.invoke(
+                prompt=prompt,
+                model=jc.judge_model,
+                cwd=judge_cwd,
+                provider_options=options,
+                stop_on_first_trigger=False,
+                timeout_seconds=jc.agent_timeout_seconds,
+            )
         )
     return _last_assistant_text(run_result.trajectory)

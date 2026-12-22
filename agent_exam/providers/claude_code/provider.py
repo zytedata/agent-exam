@@ -4,26 +4,25 @@ import json
 import subprocess
 import tempfile
 import threading
-import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from claude_measure_usage.parse import find_transcript_path
 
 from ..._models import _StrictModel
-from ...errors import FrameworkError, ProviderTimeout, RateLimitError
+from ...errors import FrameworkError, RateLimitError
 from ...mcp import canonical_server_prefix, probe_connection_check, stage_mcp_json
-from ...ratelimit import with_retries
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..process_utils import terminate_tree, wait_or_terminate
+from ..harness_run import run_harness, timeout_error
 from ..skill_staging import check_global_skills_against_staged, discover_skills
 from .blocked_plugins import enabled_blocked_in_settings
 from .doctor_probes import blocked_plugins_in_probe, hermetic_check
 from .session_checks import skill_descriptions_in_session
-from .stream_parser import StreamState, drain_stderr, drain_stream
-from .transcripts import load_run_result
+from .stream_parser import StreamState, drain_stream
+from .transcripts import classify_tool_error, load_run_result
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -43,6 +42,7 @@ class ClaudeCodeProvider(Provider):
     safe_judge_tools = ("Read", "Glob", "Grep")
     skills_rel_path: ClassVar[str] = ".claude/skills"
     task_config_model: ClassVar[type[BaseModel]] = ClaudeCodeTaskConfig
+    classify_tool_error = staticmethod(classify_tool_error)
 
     def task_options(
         self, task_cfg: ClaudeCodeTaskConfig | None, framework_cfg, task_kind: str
@@ -61,29 +61,6 @@ class ClaudeCodeProvider(Provider):
         return opts
 
     def invoke(
-        self,
-        prompt: str,
-        model: str,
-        cwd: Path,
-        provider_options: dict,
-        stop_on_first_trigger: bool,
-        timeout_seconds: int,
-    ) -> RunResult:
-        """Invoke with transparent rate-limit retry. See ratelimit.with_retries
-        for the schedule. Other errors (timeout, framework) bubble up directly.
-        """
-        return with_retries(
-            lambda: self._invoke_once(
-                prompt,
-                model,
-                cwd,
-                provider_options,
-                stop_on_first_trigger,
-                timeout_seconds,
-            )
-        )
-
-    def _invoke_once(
         self,
         prompt: str,
         model: str,
@@ -156,140 +133,58 @@ class ClaudeCodeProvider(Provider):
             provider_options.get("env_overrides"), drop=("CLAUDECODE",)
         )
 
-        cwd_abs = str(cwd.resolve())
-        started = time.time()
-        process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd_abs,
-            env=env,
-            start_new_session=True,
-        )
-        # The prompt goes over stdin: a judge prompt embeds the transcript it
-        # scores, which can run past the 32K-character command-line limit on
-        # Windows. Written from a thread since it can exceed the pipe buffer.
-        threading.Thread(
-            target=_feed_stdin, args=(process, prompt), daemon=True
-        ).start()
-
+        cwd = cwd.resolve()
         state = StreamState()
         if stop_on_first_trigger:
-            state.skill_detection_enabled = True
-            state.target_skill = provider_options.get("target_skill")
-            state.target_tool = provider_options.get("target_tool")
-            state.negative_trigger_mode = bool(provider_options.get("negative_trigger"))
-        t_out = threading.Thread(
-            target=drain_stream, args=(process.stdout, state), daemon=True
+            state.watch_for_trigger(provider_options)
+        run = run_harness(
+            cmd,
+            cwd=cwd,
+            env=env,
+            state=state,
+            drain_stdout=partial(drain_stream, state=state),
+            timeout_seconds=timeout_seconds,
+            # Over stdin: a judge prompt embeds the transcript it scores, which
+            # can run past the 32K-character command-line limit on Windows.
+            prompt=prompt,
+            cut_grace=5.0,
         )
-        t_err = threading.Thread(
-            target=drain_stderr, args=(process.stderr, state), daemon=True
-        )
-        t_out.start()
-        t_err.start()
 
-        timed_out = False
-        killed_on_skill = False
-        if stop_on_first_trigger:
-            killed_on_skill, timed_out = self._wait_with_skill_kill(
-                process, state, timeout_seconds
-            )
-        else:
-            timed_out = wait_or_terminate(process, timeout_seconds)
-
-        wall_time = time.time() - started
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-
-        if timed_out:
-            # Best-effort: if claude -p had emitted a session_id before
-            # the kill, the raw transcript on disk is usable — build a
-            # partial RunResult so the caller can still archive
-            # attempt.json + trajectory.json. Any step can fail quietly;
-            # the timeout itself is still the outcome we report.
-            partial = None
-            if state.session_id:
-                try:
-                    transcript = find_transcript_path(state.session_id, cwd_abs)
-                    if transcript:
-                        partial = load_run_result(
-                            Path(transcript),
-                            wall_time_seconds=wall_time,
-                            explicit_cost_usd=state.total_cost_usd,
-                            stream_detected_skill=state.detected_skill,
-                            stream_detected_tool=state.detected_tool,
-                            mcp_server_status=state.mcp_server_status,
-                        )
-                except Exception:
-                    partial = None
-            raise ProviderTimeout(
-                f"claude -p timed out after {timeout_seconds}s "
-                f"(session_id={state.session_id})",
-                partial_run_result=partial,
+        def load() -> RunResult:
+            if not state.session_id:
+                raise FrameworkError(
+                    "claude -p finished without emitting a session_id; "
+                    f"stderr tail:\n{state.stderr_text()}"
+                )
+            transcript = find_transcript_path(state.session_id, str(cwd))
+            if not transcript:
+                raise FrameworkError(
+                    f"transcript not found for session {state.session_id} "
+                    "under ~/.claude/projects/"
+                )
+            return load_run_result(
+                Path(transcript),
+                wall_time_seconds=run.wall_time,
+                explicit_cost_usd=state.total_cost_usd,
+                stream_detected_skill=state.detected_skill,
+                stream_detected_tool=state.detected_tool,
+                mcp_server_status=state.mcp_server_status,
             )
 
+        if run.timed_out:
+            raise timeout_error("claude -p", timeout_seconds, load)
         if state.api_error_status in _RATE_LIMIT_STATUSES:
             raise RateLimitError(
                 f"claude -p reported api_error_status={state.api_error_status} "
                 f"({state.result_error or 'no detail'})"
             )
-
-        # A skill-kill terminates the process via SIGTERM/SIGKILL, so a
-        # non-zero exit is expected; don't surface it as a framework error.
-        if process.returncode != 0 and not killed_on_skill:
-            stderr_tail = (
-                bytes(state.stderr_tail).decode("utf-8", errors="replace").strip()
-            )
+        if run.failed:
             raise FrameworkError(
-                f"claude -p exited with {process.returncode}. stderr tail:\n{stderr_tail[-1024:]}"
+                f"claude -p exited with {run.returncode}: "
+                f"{state.result_error or 'no detail'}\n"
+                f"stderr tail:\n{state.stderr_text()}"
             )
-
-        if not state.session_id:
-            stderr_tail = (
-                bytes(state.stderr_tail).decode("utf-8", errors="replace").strip()
-            )
-            raise FrameworkError(
-                "claude -p finished without emitting a session_id; "
-                f"stderr tail:\n{stderr_tail[-1024:]}"
-            )
-
-        transcript = find_transcript_path(state.session_id, cwd_abs)
-        if not transcript:
-            raise FrameworkError(
-                f"transcript not found for session {state.session_id} under ~/.claude/projects/"
-            )
-
-        return load_run_result(
-            Path(transcript),
-            wall_time_seconds=wall_time,
-            explicit_cost_usd=state.total_cost_usd,
-            stream_detected_skill=state.detected_skill,
-            stream_detected_tool=state.detected_tool,
-            mcp_server_status=state.mcp_server_status,
-        )
-
-    def _wait_with_skill_kill(
-        self, process: subprocess.Popen, state: StreamState, timeout_seconds: int
-    ) -> tuple[bool, bool]:
-        """Poll for either early skill fire, natural exit, or wall-clock timeout.
-
-        Returns `(killed_on_skill, timed_out)`.
-        """
-        deadline = time.time() + timeout_seconds
-        try:
-            while True:
-                if process.poll() is not None:
-                    return False, False
-                if state.kill_signal.wait(timeout=0.05):
-                    _terminate_tree(process)
-                    return True, False
-                if time.time() >= deadline:
-                    _terminate_tree(process)
-                    return False, True
-        except BaseException:
-            terminate_tree(process, sigterm_timeout=0)
-            raise
+        return load()
 
     def get_global_skills(self) -> list[str] | None:
         """Run a token-free clean ``claude -p`` probe and return the
@@ -478,17 +373,3 @@ def _blocked_plugins_static_check(cfg, context: str = "doctor") -> list[CheckRes
             )
         ]
     return []
-
-
-def _terminate_tree(process: subprocess.Popen) -> None:
-    terminate_tree(process)
-
-
-def _feed_stdin(process: subprocess.Popen, prompt: str) -> None:
-    try:
-        process.stdin.write(prompt.encode("utf-8"))  # type: ignore[union-attr]
-        process.stdin.close()  # type: ignore[union-attr]
-    except OSError:
-        # The process exited before reading its prompt; the exit code and
-        # stderr tail report that.
-        pass

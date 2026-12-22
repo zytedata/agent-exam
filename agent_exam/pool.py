@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .errors import AgentExamError, ProviderTimeout, UsageError
+from .clock import utc_now_iso
+from .errors import ProviderTimeout, RunError, UsageError
 from .mcp import (
     connection_check,
     is_mcp_tool,
@@ -32,6 +33,7 @@ from .mcp import (
     use_token_cache,
 )
 from .providers import get_provider
+from .ratelimit import with_retries
 from .schemas import RunResult
 from .serde import to_json_dict, write_json
 from .tasks import _FIXTURE_EMPTY_DIR_MARKERS, Task
@@ -388,13 +390,15 @@ def _execute_attempt(
         if sem is not None:
             sem.acquire()
         try:
-            run_result = provider.invoke(
-                prompt=task.prompt,
-                model=model,
-                cwd=runtime_cwd,
-                provider_options=provider_options,
-                stop_on_first_trigger=task.stop_on_first_trigger,
-                timeout_seconds=timeout,
+            run_result = with_retries(
+                lambda: provider.invoke(
+                    prompt=task.prompt,
+                    model=model,
+                    cwd=runtime_cwd,
+                    provider_options=provider_options,
+                    stop_on_first_trigger=task.stop_on_first_trigger,
+                    timeout_seconds=timeout,
+                )
             )
         finally:
             if sem is not None:
@@ -490,12 +494,6 @@ def _execute_attempt(
     )
 
 
-def _utc_now_iso() -> str:
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def _worker_entry(
     task: Task,
     attempt_n: int,
@@ -515,7 +513,7 @@ def _worker_entry(
         model,
         paths,
         attempt_started,
-        _utc_now_iso,
+        utc_now_iso,
         run_tmp_root,
         skills_to_exclude,
     )
@@ -612,8 +610,8 @@ def run_plan(
                     provider_name,
                     model,
                     paths,
-                    _utc_now_iso(),
-                    _utc_now_iso,
+                    utc_now_iso(),
+                    utc_now_iso,
                     run_tmp_root,
                     skills_to_exclude,
                 )
@@ -663,7 +661,7 @@ def run_plan(
             futures: dict[Future[AttemptOutcome], tuple[Task, int]] = {}
             for task, attempt_n in batch:
                 _announce(task, attempt_n)
-                started = _utc_now_iso()
+                started = utc_now_iso()
                 fut = pool.submit(
                     _worker_entry,
                     task,
@@ -681,10 +679,9 @@ def run_plan(
                 task, attempt_n = futures[fut]
                 try:
                     outcome = fut.result()
-                except AgentExamError:
-                    # Deliberate framework signals — a bad config or an
-                    # exhausted rate limit applies to the whole run, so let
-                    # them abort it.
+                except RunError:
+                    # A bad config or an exhausted rate limit applies to the
+                    # whole run, so let it abort.
                     raise
                 except Exception as exc:
                     print(

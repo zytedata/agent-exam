@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from .._models import _StrictModel
 from .skill_staging import stage_skills_into
@@ -17,11 +17,11 @@ if TYPE_CHECKING:
 class Provider:
     """Base class for harness adapters (Claude Code, OpenCode, etc).
 
-    Was a ``Protocol`` historically; concrete providers used duck typing.
-    Now a regular base class so shared defaults (notably
-    :py:meth:`is_same_skill`) can be inherited. Concrete providers
-    override the methods that need harness-specific behavior; the rest
-    use the inherited defaults.
+    A concrete provider has to set :attr:`name` and :attr:`skills_rel_path`
+    and to implement :meth:`invoke`, for which
+    :func:`~agent_exam.providers.harness_run.run_harness` does the process
+    handling. Everything else has a default that suits a harness with nothing
+    to add there.
     """
 
     name: str = ""
@@ -99,8 +99,21 @@ class Provider:
             return True
         return bool(":" in target and target.split(":", 1)[1] == detected)
 
-    def get_global_skills(self) -> list[str]:
-        """Return skill names loaded globally by this provider.
+    @staticmethod
+    def classify_tool_error(
+        result: str,
+    ) -> Literal["error", "permission_denied", "rejected"]:
+        """Tell from the text of a failed tool call why it failed: the tool's
+        own doing, a permission the agent did not have, or a call the harness
+        turned down before running it.
+
+        Override for a harness that reports the three alike.
+        """
+        return "error"
+
+    def get_global_skills(self) -> list[str] | None:
+        """Return skill names loaded globally by this provider, or ``None`` if
+        they cannot be listed.
 
         Override when the provider has a global skill discovery path
         (e.g. ``~/.claude/skills/``, ``~/.codex/skills/``,
@@ -117,20 +130,31 @@ class Provider:
         provider_options: dict,
         stop_on_first_trigger: bool,
         timeout_seconds: int,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Run the harness once in *cwd*.
+
+        Raises :class:`~agent_exam.errors.RateLimitError` when the model
+        provider turned the request down for now, which callers retry through
+        :func:`~agent_exam.ratelimit.with_retries`;
+        :class:`~agent_exam.errors.ProviderTimeout`, with what can be recovered
+        of the run, when it did not end in *timeout_seconds*; and
+        :class:`~agent_exam.errors.FrameworkError` when the harness failed in
+        any other way.
+        """
+        raise NotImplementedError
 
     def preflight(self, cfg: Config) -> list[CheckResult]:
         """Doctor's pre-run static checks. Anything cheap (no LLM call):
         binary/version, config-driven validation, local filesystem state.
-        Return an empty list if the provider has nothing to check.
         """
+        return []
 
     def probe_checks(self, probe_result: RunResult, cfg: Config) -> list[CheckResult]:
         """Doctor's post-probe checks, evaluated against the round-trip
         probe's RunResult (specifically its `raw_transcript_path`).
         Useful for leak detection, plugin-loading sanity, etc.
-        Return an empty list if nothing applies.
         """
+        return []
 
     def session_checks(self, run_result: RunResult, cfg: Config) -> list[CheckResult]:
         """Warnings the runner prints once, from the first finished attempt's
@@ -145,8 +169,8 @@ class Provider:
         """Warnings the runner prints at run start, before any trials.
         Used for things like "you have a conflicting plugin enabled
         globally" that the dev should see before burning tokens.
-        Return an empty list if nothing applies.
         """
+        return []
 
     def task_options(self, task_cfg: Any, framework_cfg: Any, task_kind: str) -> dict:
         """Map this provider's typed task config + framework provider

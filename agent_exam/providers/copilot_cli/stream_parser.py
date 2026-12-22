@@ -1,55 +1,32 @@
 from __future__ import annotations
 
-import io
 import json
-import threading
-from collections import deque
 from dataclasses import dataclass, field
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 from ...mcp import server_status_map, settles_tool_trigger
 from ...schemas import SkillInvocation
 from ..base import Provider
+from ..harness_run import HarnessState, iter_lines
 from .transcripts import _request_tool_name
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state filled by the reader thread as JSONL events arrive."""
+class StreamState(HarnessState):
+    """What the reader thread learns from Copilot CLI's event stream."""
 
     session_id: str | None = None
     model: str | None = None
     exit_code: int | None = None
     premium_requests: int = 0
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
 
     # All non-ephemeral events, in arrival order, for trajectory building.
     events: list = field(default_factory=list)
 
-    # MCP server name -> connection status, from the
-    # `session.mcp_servers_loaded` event. A server that fails to start
-    # leaves the agent without its tools and nothing else says so; the
-    # attempt is failed over it (see `mcp.connection_check`).
-    mcp_server_status: dict[str, str] | None = None
-
-    # Skill-detection fields (populated when skill_detection_enabled=True).
-    # `kill_signal` fires on a match so the provider's main thread can
-    # terminate the subprocess early.
-    skill_detection_enabled: bool = False
-    target_skill: str | None = None
     detected_skill: SkillInvocation | None = None
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-
-    # Tool-targeted trigger: the canonical name of the tool the run is cut
-    # on. Nothing records the call — Copilot announces every tool of a turn
-    # before running any of them, so the trajectory already has it.
-    target_tool: str | None = None
-
-    # Negative-trigger mode: kill as soon as the routing decision is clear.
-    # For Copilot CLI this is always at assistant.message time (tool calls are
-    # not streamed incrementally, only the final accumulated message carries
-    # toolRequests).
-    negative_trigger_mode: bool = False
 
     # Provider instance — used for skill-name matching and any other
     # harness-specific hooks. Required, no default: the real provider
@@ -59,29 +36,12 @@ class StreamState:
 
 
 def drain_stream(
-    stdout: IO[bytes],
-    state: StreamState,
-    raw_out: IO[bytes] | None = None,
+    stdout: IO[bytes], state: StreamState, raw_path: Path | None = None
 ) -> None:
-    """Read NDJSON lines from `stdout`, extracting fields we care about.
-
-    If `raw_out` is provided, each raw line is written there verbatim as it
-    arrives (the caller owns the file handle and closes it).
-    """
-    for raw_line in io.TextIOWrapper(stdout, encoding="utf-8", errors="replace"):
-        line = raw_line.rstrip("\n")
-        if raw_out is not None:
-            raw_out.write((line + "\n").encode())
-        if line.strip():
-            _dispatch(line, state)
-
-
-def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
-    while True:
-        chunk = stderr.read(4096)
-        if not chunk:
-            break
-        state.stderr_tail.extend(chunk)
+    """Read the JSONL events of *stdout* into *state*, keeping a verbatim copy
+    at *raw_path*."""
+    for line in iter_lines(stdout, raw_path):
+        _dispatch(line, state)
 
 
 def _dispatch(line: str, state: StreamState) -> None:

@@ -4,9 +4,28 @@ import contextlib
 import os
 import signal
 import subprocess
+import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _DEAD_PG = (ProcessLookupError, PermissionError)
 _WINDOWS = os.name == "nt"
+
+
+def feed_stdin(process: subprocess.Popen, prompt: str) -> None:
+    """Write *prompt* to the stdin of *process* and close it.
+
+    Meant for a thread of its own, since a prompt can exceed the pipe buffer.
+    """
+    try:
+        process.stdin.write(prompt.encode("utf-8"))  # type: ignore[union-attr]
+        process.stdin.close()  # type: ignore[union-attr]
+    except OSError:
+        # The process exited before reading its prompt; the exit code and
+        # stderr tail report that.
+        pass
 
 
 def _kill_tree(process: subprocess.Popen) -> None:
@@ -43,14 +62,56 @@ def terminate_tree(process: subprocess.Popen, sigterm_timeout: float = 5.0) -> N
                 os.killpg(process.pid, signal.SIGTERM)
             except _DEAD_PG:
                 return
-        try:
+        # The leader exiting says nothing about the rest of the group, so the
+        # escalation below runs either way.
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=sigterm_timeout)
+        if _WINDOWS and process.returncode is not None:
             return
-        except subprocess.TimeoutExpired:
-            pass
     _kill_tree(process)
     with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=5)
+
+
+def kill_leftovers(process: subprocess.Popen) -> None:
+    """Kill what *process*, which has exited, left running in its group.
+
+    An agent can start a server or a watcher in the background and finish
+    without stopping it. On Windows a tree cannot be found once its root is
+    gone.
+    """
+    if not _WINDOWS:
+        _kill_tree(process)
+
+
+def kill_if_orphaned(
+    process: subprocess.Popen,
+    poll_interval: float = 1.0,
+    getppid: Callable[[], int] = os.getppid,
+) -> threading.Event:
+    """Kill the tree of *process* if our own parent process dies.
+
+    Pool workers survive a SIGKILL of the main agent-exam process, so without
+    this an agent in flight keeps running, with whatever side effects it has,
+    and nobody left to score or stop it. Being reparented (to launchd/init or
+    a subreaper) is the portable death signal on macOS, which has no
+    PR_SET_PDEATHSIG.
+
+    Returns an event; set it once the process has been waited on, so that a
+    stray poll cannot race a reused pid.
+    """
+    initial_ppid = getppid()
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.is_set() and process.poll() is None:
+            if getppid() != initial_ppid:
+                terminate_tree(process, sigterm_timeout=2.0)
+                return
+            stop.wait(poll_interval)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return stop
 
 
 def wait_or_terminate(process: subprocess.Popen, timeout_seconds: float) -> bool:

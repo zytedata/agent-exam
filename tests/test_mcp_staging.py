@@ -159,7 +159,7 @@ def _capture_cmd(provider, provider_options, cwd=Path("/tmp")):
         patch("subprocess.Popen", side_effect=fake_popen),
         pytest.raises(_FakePopenError),
     ):
-        provider._invoke_once(
+        provider.invoke(
             prompt="x",
             model="",
             cwd=cwd,

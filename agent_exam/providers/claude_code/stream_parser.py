@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import io
 import json
-import threading
-from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import IO
 
 from ...mcp import server_status_map, settles_tool_trigger
 from ...schemas import SkillInvocation
+from ..harness_run import HarnessState, iter_lines
 from .skill_detect import detect_from_partial
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state that a reader thread fills as events arrive."""
+class StreamState(HarnessState):
+    """What the reader thread learns from Claude Code's event stream."""
 
     session_id: str | None = None
     total_cost_usd: float | None = None
@@ -22,35 +20,10 @@ class StreamState:
     result_subtype: str | None = None
     api_error_status: int | None = None
     result_error: str | None = None
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
-
-    # MCP server name -> connection status, from the `system/init` event.
-    # A server that fails to start leaves the agent without its tools and
-    # nothing else says so; doctor reports it (see `mcp.connection_check`).
-    mcp_server_status: dict[str, str] | None = None
-
-    # Skill-detection fields (driven by drain_stream when
-    # skill_detection_enabled=True). `kill_signal` fires on a match so the
-    # provider's main thread can terminate the subprocess early.
-    skill_detection_enabled: bool = False
-    target_skill: str | None = None  # None = fire on any skill
     detected_skill: SkillInvocation | None = None
-    # Set for a trigger task whose target is a tool rather than a skill:
-    # the run is cut on that tool's `tool_use` instead of on a skill fire,
-    # and `detected_tool` records it, since the kill lands before Claude
-    # Code writes the call to the transcript.
-    target_tool: str | None = None
+    # The tool a tool-target run was cut on. The kill lands before Claude Code
+    # writes the call to the transcript.
     detected_tool: str | None = None
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-
-    # Negative-trigger mode: for cases where the skill is expected NOT
-    # to fire, the routing decision is settled as soon as the agent
-    # either (a) starts a non-Skill, non-Read tool use, or (b) finishes
-    # its first assistant turn without firing a skill. Both are
-    # sufficient signals that the skill isn't being invoked here, so we
-    # kill early rather than let the agent keep working. Shaves tens of
-    # seconds (and tool-call cost) off negative-trigger attempts.
-    negative_trigger_mode: bool = False
 
     # Internal cursor for the current tool_use being streamed.
     _cur_tool_name: str | None = None
@@ -66,18 +39,8 @@ def drain_stream(stdout: IO[bytes], state: StreamState) -> None:
     and `is_error` from the final `result` event). Everything else is
     discarded so the pipe can't block the subprocess.
     """
-    for raw_line in io.TextIOWrapper(stdout, encoding="utf-8", errors="replace"):
-        line = raw_line.strip()
-        if line:
-            _dispatch(line, state)
-
-
-def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
-    while True:
-        chunk = stderr.read(4096)
-        if not chunk:
-            break
-        state.stderr_tail.extend(chunk)
+    for line in iter_lines(stdout):
+        _dispatch(line, state)
 
 
 def _dispatch(line: str, state: StreamState) -> None:

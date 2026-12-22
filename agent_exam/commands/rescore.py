@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import click
 
+from ..clock import report_timestamp, utc_now_iso
 from ..config import Config, load_config
 from ..errors import UsageError
 from ..judge import JudgeCache, build_judge_call
@@ -56,7 +56,7 @@ def run(evals_dir: Path, scope_spec: str) -> int:
 
     context = _build_rescore_context(cfg, data)
 
-    started = _utc_now_iso()
+    started = utc_now_iso()
     reports: list[AttemptReport] = []
     for suite, task_name, attempt_n in targets:
         task, _task_yaml = _load_current_task(evals_dir, suite, task_name)
@@ -86,9 +86,9 @@ def run(evals_dir: Path, scope_spec: str) -> int:
             f"{report.verdict.upper():<4} {report.suite}::{report.task} attempt-{report.attempt}"
         )
 
-    finished = _utc_now_iso()
+    finished = utc_now_iso()
     scope_dict = _scope_dict(scope.suite, scope.task)
-    out_path = _unique_report_path(data, _report_ts())
+    out_path = _unique_report_path(data, report_timestamp())
     write_json(
         out_path,
         report_to_dict(started, finished, scope=scope_dict, attempts=reports),
@@ -202,14 +202,6 @@ def _scope_dict(suite: str | None, task: str | None) -> dict | None:
     if task is None:
         return {"suite": suite}
     return {"suite": suite, "task": task}
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _report_ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
 
 
 def _unique_report_path(data: RunData, base_ts: str) -> Path:

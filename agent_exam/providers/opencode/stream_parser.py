@@ -1,51 +1,30 @@
 from __future__ import annotations
 
-import io
 import json
 import re
-import threading
-from collections import deque
 from dataclasses import dataclass, field
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 from ...mcp import canonical_tool_name, settles_tool_trigger
 from ...schemas import SkillInvocation
 from ..base import Provider
+from ..harness_run import HarnessState, iter_lines
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state that a reader thread fills as events arrive."""
+class StreamState(HarnessState):
+    """What the reader threads learn from OpenCode's events and logs."""
 
     session_id: str | None = None
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
 
-    # MCP server name -> connection status, read off the `--print-logs`
-    # output on stderr. A server that fails to start leaves the agent
-    # without its tools and nothing else says so; the attempt is failed
-    # over it (see `mcp.connection_check`).
-    mcp_server_status: dict[str, str] | None = None
-
-    # Skill-detection fields (driven by drain_stream when
-    # skill_detection_enabled=True). `kill_signal` fires on a match so the
-    # provider's main thread can terminate the subprocess early.
-    skill_detection_enabled: bool = False
-    target_skill: str | None = None
     detected_skill: SkillInvocation | None = None
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-
-    # Tool-targeted trigger: the canonical name of the tool the run is cut
-    # on, and the configured MCP server names its harness spelling is
-    # matched through. `detected_tool` holds the spelling OpenCode used.
-    target_tool: str | None = None
+    # The tool a tool-target run was cut on, as OpenCode spells it, and the
+    # configured MCP server names that spelling is matched through.
     detected_tool: str | None = None
     mcp_server_names: tuple[str, ...] = ()
-
-    # Negative-trigger mode: for cases where the skill is expected NOT
-    # to fire, the routing decision is settled as soon as the agent
-    # either (a) starts a non-skill tool use, or (b) finishes its
-    # first assistant turn without firing a skill.
-    negative_trigger_mode: bool = False
 
     # Provider instance — used by the transcript builder's dedupe check
     # and any other harness-specific hooks. Required, no default: the
@@ -56,20 +35,12 @@ class StreamState:
 
 
 def drain_stream(
-    stdout: IO[bytes], state: StreamState, raw_out: IO[bytes] | None = None
+    stdout: IO[bytes], state: StreamState, raw_path: Path | None = None
 ) -> None:
-    """Read NDJSON lines from `stdout`, extracting fields we care about.
-
-    If `raw_out` is provided, each raw line is written there verbatim as it
-    arrives (the caller owns the file handle and closes it). Writing happens
-    before any parsing so the file is faithful to the original byte stream.
-    """
-    for raw_line in io.TextIOWrapper(stdout, encoding="utf-8", errors="replace"):
-        line = raw_line.rstrip("\n")
-        if raw_out is not None:
-            raw_out.write((line + "\n").encode())
-        if line.strip():
-            _dispatch(line, state)
+    """Read the JSONL events of *stdout* into *state*, keeping a verbatim copy
+    at *raw_path*."""
+    for line in iter_lines(stdout, raw_path):
+        _dispatch(line, state)
 
 
 _MCP_LOG = re.compile(r"\bservice=mcp\b.*?\bkey=(\S+)")
