@@ -168,6 +168,8 @@ class OpenCodeProvider(Provider):
                 stream_detected_tool=state.detected_tool,
                 raw_transcript_path=raw_path,
                 user_prompt=prompt,
+                env=env,
+                interrupted=run.timed_out or run.cut_short,
             )
 
         if run.timed_out:

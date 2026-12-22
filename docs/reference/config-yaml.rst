@@ -170,6 +170,11 @@ Common fields
     ``true``, and keeps evals hermetic the way ``blocked_plugins`` does from
     the other direction.
 
+Transcripts are read from the database OpenCode keeps its sessions in: the one
+``OPENCODE_DB`` or ``XDG_DATA_HOME`` name in the environment of the run, or
+:file:`~/.local/share/opencode/opencode.db`. A completed run that is not in
+there is an error.
+
 ``codex_cli``
 -------------
 
