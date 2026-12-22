@@ -171,12 +171,13 @@ agent the moment it invokes a skill, be it the target or another one: they are
 graded on the first skill to fire. Negative cases kill as soon as the routing
 is observably elsewhere: either the agent reaches for a non-skill tool, or its
 first turn ends with no skill fired. On Claude Code, ``Read`` is exempt,
-because some skills inspect files before routing. Codex CLI exposes skill use
-as an announcement and a read of :file:`.agents/skills/<name>/SKILL.md`, and
-its provider uses those stream signals for the same early kill. Either way the
-skill body normally does not execute, and you pay for one short routing turn.
-The negative half of this is a skill-target optimization: with a ``tool:``
-target, positives cut on the first MCP call and negatives run the turn out.
+because some skills inspect files before routing; on Codex CLI, so are shell
+commands that only read files. Codex CLI exposes skill use as an announcement
+and a read of :file:`.agents/skills/<name>/SKILL.md`, and its provider uses
+those stream signals for the same early kill. Either way the skill body
+normally does not execute, and you pay for one short routing turn. The negative
+half of this is a skill-target optimization: with a ``tool:`` target, positives
+cut on the first MCP call and negatives run the turn out.
 
 **Shared working directory across attempts, for fixtureless triggers.** All
 fixtureless trigger attempts in a run share one working directory. Claude Code

@@ -476,7 +476,7 @@ def test_codex_records_the_call_its_session_may_not_have():
         wall_time_seconds=0.0,
         stream_detected_tool=_TARGET,
         user_prompt="Find the invoice for March.",
-        allow_minimal_trigger_result=True,
+        interrupted=True,
     )
 
     assert _graded(result)
