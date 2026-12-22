@@ -153,7 +153,13 @@ transcript.
 
 ``include_trajectory``
     Whether the judge sees the full (truncated) transcript, or only the final
-    response. Defaults to ``true``.
+    response. Defaults to ``include_trajectory`` under :ref:`judge-config`,
+    which is ``true`` unless set.
+
+``pass_on``
+    Verdicts that pass the assertion: any that starts with one of these,
+    ignoring case. The judge answers ``YES``, ``NO`` or ``UNCLEAR``. Defaults to
+    ``pass_on`` under :ref:`judge-config`, which is ``["YES"]`` unless set.
 
 ``judge_agent``
 ---------------
@@ -179,7 +185,10 @@ structure beyond what a single regex captures.
 
 ``include_trajectory``
     Whether the judge sees the full transcript in addition to the working
-    directory. Defaults to ``true``.
+    directory. Defaults as in ``judge``.
+
+``pass_on``
+    As in ``judge``.
 
 It costs more than ``judge`` — a multi-turn tool loop rather than a one-shot
 call — and its cache hits are scoped per working directory. See

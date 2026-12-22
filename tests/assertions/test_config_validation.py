@@ -111,6 +111,7 @@ _INVALID = [
     ("judge_agent", {}, "criterion"),
     ("judge_agent", {"criterion": "x", "pass_on": []}, "at least 1 item"),
     ("judge_agent", {"criterion": "x", "pass_on": [""]}, "non-empty"),
+    ("judge_agent", {"criterion": "x", "pass_on": [" "]}, "non-empty"),
     ("no_permission_errors", {"ignore": ["Bash"]}, "Extra inputs"),
     ("no_permission_errors", "oops", "valid dictionary"),
 ]

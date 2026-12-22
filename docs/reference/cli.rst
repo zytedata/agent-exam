@@ -212,9 +212,12 @@ What replay costs:
 - Deterministic assertions are pure functions of the archived state, so they
   are free.
 - Judge assertions need an LLM call per judge per attempt in scope, but
-  verdicts are cached per run on ``(criterion, output, model)``. Unchanged
-  judges are cache hits, so rescoring after changing one criterion only pays
-  for that criterion, even when you rescore the whole run.
+  verdicts are cached per run on everything the judge goes by: its whole prompt
+  — the criterion, the response and the transcript — with the harness and model
+  it runs on, and for ``judge_agent`` the working directory. Unchanged judges
+  are cache hits, so rescoring after changing one criterion only pays for that
+  criterion, even when you rescore the whole run. A judge that did not state a
+  verdict is asked again.
 
 Rescoring works on reality-check runs too.
 

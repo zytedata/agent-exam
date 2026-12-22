@@ -344,6 +344,14 @@ def test_an_attempt_that_cannot_be_graded_is_an_error_of_its_own(
     assert "scoring error s::t attempt-4: RuntimeError('judge is down')" in err
 
 
+def test_a_judge_without_a_reply_is_an_error(evals, monkeypatch):
+    _write_task(evals, "judge: x.")
+    write_run(evals, RUN, entry())
+    _stub_judge(monkeypatch, {"do the thing": " "})
+    assert rescore.run(evals, RUN) == 1
+    assert _verdicts(evals) == {("t", 1): "error"}
+
+
 def test_running_out_of_rate_limit_retries_ends_the_rescore(evals, monkeypatch):
     _write_task(evals, "judge: x.")
     run = write_run(evals, RUN, entry())

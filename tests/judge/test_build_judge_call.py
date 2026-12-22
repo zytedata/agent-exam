@@ -41,3 +41,8 @@ def test_judge_model_overrides_provider_block():
     )
     jc = build_judge_call(cfg, get_provider("claude_code"))
     assert jc.judge_model == "judge-1"
+
+
+def test_include_trajectory_comes_from_the_config():
+    cfg = _config(judge={"include_trajectory": False})
+    assert build_judge_call(cfg, get_provider("dummy")).include_trajectory is False

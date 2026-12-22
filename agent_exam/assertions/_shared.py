@@ -1,4 +1,4 @@
-"""Config models shared across multiple assertions."""
+"""Configs and logic shared across multiple assertions."""
 
 from __future__ import annotations
 
@@ -8,13 +8,24 @@ from typing import TYPE_CHECKING, ClassVar
 from pydantic import Field, StrictBool, field_validator, model_validator
 
 from .._models import _ScalarShorthandModel, _StrictModel
+from ..judge import (
+    build_prompt,
+    format_trajectory,
+    key_for,
+    parse_verdict,
+    verdict_passes,
+)
+from ..judge.format_trajectory import final_output_text
 from ..mcp import is_mcp_tool_target, mcp_tool_target
+from ..schemas import AssertionResult
 from ..trajectory_walk import iter_tool_calls
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from ..schemas import ToolCallBlock, Turn
+    from ..schemas import RunResult, ToolCallBlock, Turn
+    from ..scoring_context import ScoringContext
 
 
 class JudgeConfigBase(_ScalarShorthandModel):
@@ -24,7 +35,8 @@ class JudgeConfigBase(_ScalarShorthandModel):
 
     _shorthand_key: ClassVar[str] = "criterion"
     criterion: str
-    include_trajectory: StrictBool = True
+    # None: what `judge.include_trajectory` in the config says.
+    include_trajectory: StrictBool | None = None
     pass_on: list[str] | None = Field(default=None, min_length=1)
 
     @field_validator("criterion")
@@ -37,9 +49,60 @@ class JudgeConfigBase(_ScalarShorthandModel):
     @field_validator("pass_on")
     @classmethod
     def _no_empty_entries(cls, v: list[str] | None) -> list[str] | None:
-        if v is not None and not all(s for s in v):
+        if v is not None and not all(s.strip() for s in v):
             raise ValueError("entries must be non-empty strings")
         return v
+
+
+def judge_criterion(
+    name: str,
+    config: JudgeConfigBase,
+    result: RunResult,
+    context: ScoringContext,
+    ask: Callable[[str], str],
+    *,
+    environment: Sequence[str] = (),
+) -> AssertionResult:
+    """Have the judge decide on a criterion, unless it already did.
+
+    *ask* sends the prompt. *environment* identifies what the judge can look
+    at besides the prompt; a judge with any is told to inspect its working
+    directory.
+    """
+    judge, cache = context.judge_call, context.judge_cache
+    include_trajectory = config.include_trajectory
+    if include_trajectory is None:
+        include_trajectory = judge.include_trajectory
+    prompt = build_prompt(
+        config.criterion,
+        final_output_text(result.trajectory),
+        format_trajectory(result.trajectory) if include_trajectory else "",
+        include_trajectory,
+        inspect_cwd=bool(environment),
+    )
+    key = key_for(prompt, judge.provider.name, judge.judge_model, *environment)
+    cached = cache.get(key) if cache is not None else None
+    if cached is not None:
+        verdict, reasoning = cached["verdict"], cached.get("reasoning", "")
+    else:
+        verdict, reasoning = parse_verdict(ask(prompt))
+        if verdict is None:
+            # Not cached: asking again may well get an answer.
+            verdict = "UNCLEAR"
+        elif cache is not None:
+            cache.put(key, config.criterion, verdict, reasoning)
+
+    pass_on = config.pass_on or context.judge_pass_on or ["YES"]
+    return AssertionResult(
+        pass_=verdict_passes(verdict, pass_on),
+        reason=f"{name} said {verdict}",
+        details={
+            "verdict": verdict,
+            "reasoning": reasoning,
+            "criterion": config.criterion,
+            "cache": "miss" if cached is None else "hit",
+        },
+    )
 
 
 class ArgumentMatcher(_StrictModel):
