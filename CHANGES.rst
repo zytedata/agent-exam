@@ -22,6 +22,63 @@ All harnesses
 -   A used-up plan ends the run with exit code 3 on Codex CLI and OpenCode too,
     and rate limits are retried on every harness.
 
+-   A run that is cut short, by Ctrl+C or a used-up plan, reports the attempts
+    it finished. ``runs`` and ``show`` tell how far it got, and ``incomplete``
+    in :file:`run.json` why it stopped. A ``SIGTERM`` now does the same as
+    Ctrl+C, with exit status 143.
+
+-   After Ctrl+C, agents get up to two seconds to stop what they started. A
+    second Ctrl+C stops them at once.
+
+-   An attempt that breaks down is reported as an error, and the others still
+    run. The exit status is then 1, also with ``--without-skill``,
+    ``--no-skills`` and ``--no-mcp``.
+
+-   A session retried because of a rate limit starts in a clean directory.
+
+-   ``--without-skill`` is refused if there is no skill to withhold, and so is
+    any run with a directory in ``skills_dirs`` that does not exist.
+
+-   Symlinks that an agent makes within its working directory are archived.
+
+Configuration
+-------------
+
+-   These mistakes, which had no effect or caused a traceback, are now reported:
+
+    -   unknown harnesses under ``providers`` and unknown keys in
+        ``[tool.agent-exam]``,
+
+    -   an ``oauth`` key with nothing after it,
+
+    -   a concurrency group of less than 1, and ``-k`` with less than 1,
+
+    -   files named :file:`tasks/*.yml` or :file:`suite.yaml`, which are not
+        read,
+
+    -   two files that make a task of the same name,
+
+    -   invalid YAML or TOML.
+
+-   ``known_issue`` works in trigger files, as documented.
+
+-   Booleans in ``setup.env`` reach the agent as ``true`` and ``false``.
+
+-   Running ``*::<task>`` includes tasks that their tags exclude by default, as
+    naming the suite does.
+
+MCP servers
+-----------
+
+-   Access tokens are renewed if they would not last for an attempt.
+
+-   Refreshing a login is safe with several runs at the same time, which could
+    get the login revoked. A file of logins that cannot be read is reported
+    instead of overwritten.
+
+-   ``mcp login`` supports ``${VAR}`` in ``client_id`` and ``scope``, and the
+    check of server commands before a run supports it in ``command``.
+
 Grading and reports
 -------------------
 
