@@ -136,7 +136,7 @@ def _stage_attempt_cwd(task: Task, evals_dir: Path, attempt_cwd: Path) -> None:
         _copy_fixture(fixture_src, attempt_cwd)
 
 
-_SKILL_DISCOVERY_DIRS = frozenset({".opencode", ".claude", ".github", ".agents"})
+_SKILL_DISCOVERY_DIRS = frozenset({".opencode", ".claude", ".github", ".agents", ".pi"})
 
 
 def _mirror_cwd(src: Path, dst: Path) -> None:
@@ -147,9 +147,9 @@ def _mirror_cwd(src: Path, dst: Path) -> None:
     the run finishes.
 
     Skill-discovery directories (``.opencode/skills``, ``.claude/skills``,
-    ``.github/skills``, ``.agents/skills``) are skipped so archives stay
-    small — the symlinks would otherwise be resolved and all skill files
-    copied into every attempt's archive.
+    ``.github/skills``, ``.agents/skills``, ``.pi/skills``) are skipped so
+    archives stay small — the symlinks would otherwise be resolved and all
+    skill files copied into every attempt's archive.
     """
 
     def _ignore_skills(directory: str, contents: list[str]) -> set[str]:

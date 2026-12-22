@@ -9,6 +9,20 @@ _DEAD_PG = (ProcessLookupError, PermissionError)
 _WINDOWS = os.name == "nt"
 
 
+def feed_stdin(process: subprocess.Popen, prompt: str) -> None:
+    """Write *prompt* to the stdin of *process* and close it.
+
+    Meant for a thread of its own, since a prompt can exceed the pipe buffer.
+    """
+    try:
+        process.stdin.write(prompt.encode("utf-8"))  # type: ignore[union-attr]
+        process.stdin.close()  # type: ignore[union-attr]
+    except OSError:
+        # The process exited before reading its prompt; the exit code and
+        # stderr tail report that.
+        pass
+
+
 def _kill_tree(process: subprocess.Popen) -> None:
     if _WINDOWS:
         subprocess.run(

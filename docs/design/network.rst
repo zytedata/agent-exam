@@ -100,6 +100,15 @@ approvals and security
 for the upstream model, and :ref:`codex-cli-task-block` for the remaining
 fields.
 
+Pi has neither a permission system nor a sandbox: every tool it is given runs
+unattended, with full network. ``allowed_tools`` chooses which tools those are,
+but cannot narrow ``bash`` down to particular commands:
+
+.. code-block:: yaml
+
+    pi:
+      allowed_tools: [read, edit, write] # no shell
+
 A task can carry blocks for several harnesses side by side. Only the block for
 the harness actually running is used:
 

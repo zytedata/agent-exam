@@ -74,6 +74,8 @@ discovery path, so the agent loads them without a plugin manifest:
      - :file:`.github/skills/`
    * - ``opencode``
      - :file:`.opencode/skills/`
+   * - ``pi``
+     - :file:`.pi/skills/`
 
 Real directory copies are used rather than symlinks, because some harnesses'
 bash sandboxes cannot traverse symlinks that point outside the working tree.
@@ -208,6 +210,34 @@ No harness-specific fields beyond the common ones; the per-task
   ``metrics.raw["premium_requests"]`` holds the number of premium LLM requests
   the session consumed.
 - Skills are staged for walk-up discovery, so no plugin manifest is required.
+
+``pi``
+------
+
+No harness-specific fields beyond the common ones. Model ids include the
+provider, as in ``opencode-go/deepseek-v4.1-flash``; ``pi --list-models`` prints
+the ones you can use.
+
+Each attempt runs under a temporary Pi agent directory that holds only your
+credentials, your model definitions and your default model. The rest of
+:file:`~/.pi/agent` stays out of the run, and so do the skills in
+:file:`~/.agents/skills`. Pass whatever a run does need through ``extra_args``:
+
+.. code-block:: yaml
+
+    providers:
+      pi:
+        extra_args: ["--thinking", "high", "--extension", "/path/to/extension.ts"]
+
+Two things worth knowing:
+
+- Pi has no tool for loading skills: the agent reads :file:`SKILL.md` instead,
+  so that is what counts as an invocation. A ``/skill:<name>`` prompt counts as
+  well.
+
+- MCP tools are called from scripts that the agent passes to Pi's ``codemode``
+  tool. The trajectory has a ``codemode`` call for each script, followed by the
+  calls the script made.
 
 .. _judge-config:
 
@@ -398,8 +428,8 @@ is about.
 A server that fails to connect leaves the agent silently without its tools, so
 an attempt whose harness reports one is an ``error`` rather than a graded
 result. The statuses land in the attempt's :file:`attempt.json`. ``claude_code``,
-``copilot_cli`` and ``opencode`` each report them; ``codex_cli`` reports
-nothing, and under it a server that never came up surfaces as the task
+``copilot_cli`` and ``opencode`` each report them; ``codex_cli`` and ``pi``
+report nothing, and under them a server that never came up surfaces as the task
 failing.
 
 Assertions grade MCP tool calls through ``mcp_tool_called``,

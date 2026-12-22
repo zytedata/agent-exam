@@ -2,6 +2,11 @@
 Changes
 =======
 
+0.3.1 (unreleased)
+==================
+
+-   Added support for `Pi <https://pi.dev>`__, as the ``pi`` harness.
+
 0.3.0 (2026-10-20)
 ==================
 

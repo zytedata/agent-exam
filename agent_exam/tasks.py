@@ -31,6 +31,7 @@ from .providers.codex_cli.provider import CodexCliTaskConfig
 from .providers.copilot_cli.provider import CopilotCliTaskConfig
 from .providers.dummy import DummyTaskConfig
 from .providers.opencode.provider import OpenCodeTaskConfig
+from .providers.pi.provider import PiTaskConfig
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 # Recognized provider/harness sections in a task YAML. Each provider
 # owns the schema for its own section via `Provider.task_config_model`.
 KNOWN_PROVIDER_NAMES = frozenset(
-    {"claude_code", "dummy", "opencode", "copilot_cli", "codex_cli"}
+    {"claude_code", "dummy", "opencode", "copilot_cli", "codex_cli", "pi"}
 )
 
 # Meta-keys allowed alongside an assertion type key in a YAML list item.
@@ -159,6 +160,7 @@ class _TaskCommonModel(_StrictModel):
     codex_cli: CodexCliTaskConfig | None = None
     opencode: OpenCodeTaskConfig | None = None
     copilot_cli: CopilotCliTaskConfig | None = None
+    pi: PiTaskConfig | None = None
     dummy: DummyTaskConfig | None = None
 
     def _provider_configs(self) -> dict[str, Any]:

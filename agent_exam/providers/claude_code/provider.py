@@ -17,7 +17,7 @@ from ...ratelimit import with_retries
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..process_utils import terminate_tree, wait_or_terminate
+from ..process_utils import feed_stdin, terminate_tree, wait_or_terminate
 from ..skill_staging import check_global_skills_against_staged, discover_skills
 from .blocked_plugins import enabled_blocked_in_settings
 from .doctor_probes import blocked_plugins_in_probe, hermetic_check
@@ -170,9 +170,7 @@ class ClaudeCodeProvider(Provider):
         # The prompt goes over stdin: a judge prompt embeds the transcript it
         # scores, which can run past the 32K-character command-line limit on
         # Windows. Written from a thread since it can exceed the pipe buffer.
-        threading.Thread(
-            target=_feed_stdin, args=(process, prompt), daemon=True
-        ).start()
+        threading.Thread(target=feed_stdin, args=(process, prompt), daemon=True).start()
 
         state = StreamState()
         if stop_on_first_trigger:
@@ -482,13 +480,3 @@ def _blocked_plugins_static_check(cfg, context: str = "doctor") -> list[CheckRes
 
 def _terminate_tree(process: subprocess.Popen) -> None:
     terminate_tree(process)
-
-
-def _feed_stdin(process: subprocess.Popen, prompt: str) -> None:
-    try:
-        process.stdin.write(prompt.encode("utf-8"))  # type: ignore[union-attr]
-        process.stdin.close()  # type: ignore[union-attr]
-    except OSError:
-        # The process exited before reading its prompt; the exit code and
-        # stderr tail report that.
-        pass

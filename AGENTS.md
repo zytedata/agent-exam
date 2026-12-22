@@ -18,7 +18,8 @@ host agent as a **subprocess** (for Claude Code:
 locates the session transcript, and runs the task's assertions against it.
 
 Harnesses sit behind a `Provider` adapter (`claude_code`, `codex_cli`,
-`copilot_cli`, `opencode`, plus `dummy` for testing the runner without an LLM).
+`copilot_cli`, `opencode`, `pi`, plus `dummy` for testing the runner without an
+LLM).
 Everything above the adapter — assertions, scoring, reports — works on the
 normalized `RunResult`, so a new harness is an adapter, not a core change.
 

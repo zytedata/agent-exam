@@ -14,6 +14,7 @@ from agent_exam.providers.opencode.provider import (
     OpenCodeProvider,
     build_permission_config,
 )
+from agent_exam.providers.pi.provider import PiProvider
 
 
 def test_base_provider_has_empty_safe_judge_tools():
@@ -44,6 +45,11 @@ def test_codex_cli_safe_judge_tools():
     _build_cmd translates to --sandbox read-only + no network + no web
     search — Codex has no native read/glob/grep-only shell policy."""
     assert CodexCliProvider.safe_judge_tools == ("command_execution",)
+
+
+def test_pi_safe_judge_tools():
+    """Pi's read-only tools, three of which it leaves off by default."""
+    assert PiProvider.safe_judge_tools == ("read", "grep", "find", "ls")
 
 
 def test_dummy_provider_has_no_safe_judge_tools():

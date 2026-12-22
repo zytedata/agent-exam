@@ -23,6 +23,10 @@ def get_provider(name: str) -> Provider:
         from .copilot_cli.provider import CopilotCliProvider
 
         return CopilotCliProvider()
+    if name == "pi":
+        from .pi.provider import PiProvider
+
+        return PiProvider()
     raise ValueError(f"unknown provider {name!r}")
 
 
@@ -32,6 +36,7 @@ __all__ = [
     "CopilotCliProvider",
     "DummyProvider",
     "OpenCodeProvider",
+    "PiProvider",
     "Provider",
     "get_provider",
 ]

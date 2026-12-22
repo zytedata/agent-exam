@@ -38,7 +38,7 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
 ``--provider <name>``
     Harness to invoke. Defaults to ``default_harness`` in
     :file:`evals/config.yaml`. One of ``claude_code``, ``codex_cli``,
-    ``copilot_cli``, ``opencode`` or ``dummy``.
+    ``copilot_cli``, ``opencode``, ``pi`` or ``dummy``.
 
 ``--model <id>``
     Model id, or an alias declared in ``model_aliases``. Defaults to the

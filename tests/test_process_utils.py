@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from agent_exam.providers.process_utils import wait_or_terminate
+from agent_exam.providers.process_utils import feed_stdin, wait_or_terminate
 
 
 class _InterruptOnce:
@@ -28,6 +28,14 @@ class _InterruptOnce:
             self._raised = True
             raise KeyboardInterrupt
         return self._process.wait(timeout=timeout)
+
+
+def test_feed_stdin_outlives_a_process_that_does_not_read():
+    """Its exit code and stderr are what tell the story."""
+    process = subprocess.Popen(["true"], stdin=subprocess.PIPE)
+    process.wait(timeout=10)
+
+    feed_stdin(process, "x" * 200_000)
 
 
 def test_wait_or_terminate_returns_false_on_clean_exit():

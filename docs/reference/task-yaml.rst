@@ -428,8 +428,8 @@ Harness-specific blocks
 =======================
 
 A top-level mapping named after a harness holds configuration that is only
-meaningful for that harness: ``claude_code:``, ``codex_cli:``, ``copilot_cli:``
-and ``opencode:``. Unknown keys inside one fail at task-load time, which
+meaningful for that harness: ``claude_code:``, ``codex_cli:``, ``copilot_cli:``,
+``opencode:`` and ``pi:``. Unknown keys inside one fail at task-load time, which
 catches typos like ``allow_tools``.
 
 The literal YAML keyword ``providers:`` used in :ref:`meta-fields
@@ -571,3 +571,23 @@ cover subagent spawning and waiting.
 Copilot CLI tool names are lowercase plain identifiers (``bash``, ``read``,
 ``write``, ``web_search``, …) — no glob patterns and no parenthesised
 sub-commands like Claude Code's ``Bash(curl*)``.
+
+``pi``
+------
+
+.. code-block:: yaml
+
+    pi:
+      allowed_tools:
+        - bash
+        - write
+
+``allowed_tools``
+    Tools passed to ``--tools``, which takes them away from the model when they
+    are not listed. ``read`` is added when there are skills to load, and
+    ``codemode`` when there are MCP servers, whose tools are called through it.
+    Without a list the agent has Pi's defaults: ``read``, ``bash``, ``edit`` and
+    ``write``.
+
+Entries can also amend the defaults instead of replacing them, if all of them
+start with ``+`` or ``-``: ``["-bash", "+grep"]``.

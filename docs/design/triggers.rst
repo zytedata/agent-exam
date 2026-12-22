@@ -130,10 +130,10 @@ call decides nothing — the agent can call one tool and still reach for the
 target afterwards — so the only decisive signal is the turn ending without the
 call.
 
-Claude Code and Copilot CLI see a call announced before it runs; Codex CLI cuts
-as it starts and OpenCode once it is over, so on those two the tool does run —
-keep that in mind for a tool with side effects. Any tool the agent reaches for
-on the way runs regardless.
+Claude Code and Copilot CLI see a call announced before it runs; Codex CLI and
+Pi cut as it starts and OpenCode once it is over, so on those three the tool
+does run — keep that in mind for a tool with side effects. Any tool the agent
+reaches for on the way runs regardless.
 
 Tool cases get the whole ``default_task_timeout_seconds`` rather than the
 60-second trigger default. That default assumes a skill fires immediately;
