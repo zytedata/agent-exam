@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -341,8 +342,19 @@ def is_mcp_tool_target(name: str, target: str) -> bool:
         return True
     if not is_mcp_tool(name):
         return False
+    server, tool = split_canonical_tool_name(name)
     target_server, target_tool = split_canonical_tool_name(target)
-    return target_server is None and split_canonical_tool_name(name)[1] == target_tool
+    return target_server in (None, server) and (
+        as_identifier(tool) == as_identifier(target_tool)
+    )
+
+
+def as_identifier(tool: str) -> str:
+    """Spell *tool* the way harnesses do that cannot show the model its name as
+    it is, for a hyphen or a dot in it. What the server calls the tool is not
+    always known then, so names are told apart only by what this keeps.
+    """
+    return re.sub(r"[^A-Za-z0-9_]", "_", tool)
 
 
 def settles_tool_trigger(name: str, target: str, negative: bool) -> bool:

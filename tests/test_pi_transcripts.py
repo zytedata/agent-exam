@@ -218,6 +218,27 @@ def test_a_retried_response_leaves_the_trajectory_but_not_the_bill():
     assert result.metrics.cost_usd == 0.5
 
 
+def test_calls_to_the_model_outside_of_turns_are_paid_for_too():
+    """Those that a tool made, and that summarized a long conversation."""
+
+    def usage(tokens: int) -> dict:
+        return {"input": tokens, "totalTokens": tokens, "cost": {"total": tokens / 8}}
+
+    result = _build(
+        _message("assistant", _call("c", "codemode"), usage=usage(10)),
+        _end("c", "codemode", _text("ok"), durationMs=1),
+        _message("toolResult", _text("ok"), toolCallId="c", usage=usage(200)),
+        {"type": "compaction_end", "result": {"summary": "…", "usage": usage(20)}},
+        {"type": "compaction_end", "aborted": True},
+        _message("assistant", _text("done"), usage=usage(2)),
+    )
+
+    assert result.metrics.tokens.input == 232
+    assert result.metrics.cost_usd == 29
+    assert result.metrics.peak_context == 10
+    assert result.metrics.turn_count == 2
+
+
 def test_events_about_nothing_known_are_passed_over():
     result = _build(
         {"type": "auto_retry_start", "attempt": 1},

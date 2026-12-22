@@ -27,7 +27,12 @@ if TYPE_CHECKING:
     from ...schemas import RunResult
 
 _RATE_LIMIT_RE = re.compile(
-    r"^(?:429|529)\b|rate.?limit|too many requests|overloaded", re.IGNORECASE
+    # The status may come after the name of the provider, but must not be part
+    # of a longer number or id.
+    r"(?<![a-z0-9])(?:429|529)(?![a-z0-9])"
+    r"|rate.?limit|too many requests|overloaded"
+    r"|^throttling error:|rate increased too quickly",
+    re.IGNORECASE,
 )
 
 
@@ -50,9 +55,15 @@ class PiProvider(Provider):
     def task_options(
         self, task_cfg: PiTaskConfig | None, framework_cfg, task_kind: str
     ) -> dict:
-        if task_cfg and task_cfg.allowed_tools:
+        if task_cfg and task_cfg.allowed_tools is not None:
             return {"allowed_tools": list(task_cfg.allowed_tools)}
         return {}
+
+    def judge_options(self) -> dict:
+        return {"allowed_tools": [], "trust_cwd": False}
+
+    def judge_agent_options(self) -> dict:
+        return {**self.judge_options(), **super().judge_agent_options()}
 
     def invoke(
         self,
@@ -152,24 +163,31 @@ class PiProvider(Provider):
 
 
 def _build_cmd(model: str, cwd: Path, provider_options: dict) -> list[str]:
-    # `--approve` trusts the project files in the attempt's cwd, which pi
-    # would otherwise ask about. `--no-skills` leaves out the skills under the
-    # home directory; those of the project are then named one directory at a
-    # time.
-    cmd = ["pi", "--mode", "json", "--no-session", "--approve", "--no-skills"]
-    skill_dirs = [path for path in SKILL_DIRS if (cwd / path).is_dir()]
+    # `--no-skills` leaves out the skills under the home directory; those of the
+    # project are then named one directory at a time.
+    cmd = ["pi", "--mode", "json", "--no-session", "--no-skills"]
+    skill_dirs = []
+    if provider_options.get("trust_cwd", True):
+        # Trust the project files there, which pi would otherwise ask about.
+        cmd.append("--approve")
+        skill_dirs = [path for path in SKILL_DIRS if (cwd / path).is_dir()]
+    else:
+        # A judge looks at files that the agent it judges had control of. pi
+        # would run the extensions among them and follow the instructions.
+        cmd.extend(["--no-approve", "--no-context-files"])
     for path in skill_dirs:
         cmd.extend(["--skill", path])
     if model:
         cmd.extend(["--model", model])
-    allowed = list(provider_options.get("allowed_tools") or [])
-    if allowed:
+    allowed = provider_options.get("allowed_tools")
+    if allowed is not None:
         required = []
         if skill_dirs:
             required.append("read")
         if provider_options.get("mcp_server_names"):
             required.append("codemode")
-        cmd.extend(["--tools", ",".join(_with_required_tools(allowed, required))])
+        tools = _with_required_tools(allowed, required)
+        cmd.extend(["--tools", ",".join(tools)] if tools else ["--no-tools"])
     cmd.extend(provider_options.get("extra_args") or [])
     return cmd
 
@@ -181,7 +199,7 @@ def _with_required_tools(allowed: list[str], required: list[str]) -> list[str]:
     A list made only of ``+name`` and ``-name`` entries amends pi's default
     tools rather than replacing them, and a plain name would change that.
     """
-    amends = all(tool.startswith(("+", "-")) for tool in allowed)
+    amends = bool(allowed) and all(tool.startswith(("+", "-")) for tool in allowed)
     named = {tool.lstrip("+") for tool in allowed}
     return allowed + [
         f"+{tool}" if amends else tool for tool in required if tool not in named

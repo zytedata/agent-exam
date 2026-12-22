@@ -83,6 +83,27 @@ def _emit(state: StreamState, event: dict) -> bool:
         ("bash", {"command": f"echo $(cat {_SKILL})"}, ["probe"]),
         ("bash", {"command": f"cat notes.md > {_SKILL}"}, []),
         ("bash", {"command": "cat .pi/skills/*/SKILL.md"}, []),
+        ("bash", {"command": f"cat < {_SKILL}"}, ["probe"]),
+        ("bash", {"command": f"echo `cat {_SKILL}`"}, ["probe"]),
+        ("bash", {"command": f"# let's see\ncat {_SKILL}"}, ["probe"]),
+        ("bash", {"command": f"cat \\\n  {_SKILL}"}, ["probe"]),
+        ("bash", {"command": "cat .pi/skills/{a,b}/SKILL.md"}, ["a", "b"]),
+        ("bash", {"command": "cat .pi/skills/$s/SKILL.md"}, []),
+        (
+            "bash",
+            {"command": "for s in a b; do cat .pi/skills/$s/SKILL.md; done"},
+            ["a", "b"],
+        ),
+        (
+            "bash",
+            {"command": 'for s in a\ndo\n cat ".pi/skills/${s}/SKILL.md"\ndone'},
+            ["a"],
+        ),
+        (
+            "bash",
+            {"command": "for s in $(ls); do cat .pi/skills/$s/SKILL.md; done"},
+            [],
+        ),
         ("bash", {"command": f"ls {_SKILL}"}, []),
     ],
 )
@@ -117,6 +138,17 @@ def test_a_positive_case_waits_through_other_work():
         (("codemode", {"code": "…"}), False),
         (("bash", {"command": "git tag v2.1"}), True),
         (("bash", {"command": "ls; git tag v2.1"}), True),
+        (("bash", {"command": "ls 2>/dev/null; ls missing 2>&1"}), False),
+        (("bash", {"command": "grep '->' a.py; awk -F \">\" 1 b"}), False),
+        (("bash", {"command": "for f in *; do head $f; done"}), False),
+        (("bash", {"command": "echo '# 2.1' > CHANGELOG.md"}), True),
+        (("bash", {"command": "echo '# 2.1' >& CHANGELOG.md"}), True),
+        (("bash", {"command": "> CHANGELOG.md"}), True),
+        (("bash", {"command": "sed -n 1,5p a.txt"}), False),
+        (("bash", {"command": "sed -i.bak s/a/b/ a.txt"}), True),
+        (("bash", {"command": "find . -exec grep x {} +"}), False),
+        (("bash", {"command": "find . -exec rm {} +"}), True),
+        (("bash", {"command": "find . -name '*.pyc' -delete"}), True),
         (("edit", {"path": "a.txt"}), True),
         (("mcp__my_files__search", {}), True),
     ],
@@ -186,25 +218,27 @@ def test_a_tool_trigger_is_cut_on_the_call_that_decides_it(target, negative, nam
     assert calls[-1].status == "aborted"
 
 
-def test_a_shortened_name_is_recognized_by_the_result():
-    """Names are cut at 64 characters and end in a hash, leaving nothing to
-    match on until the call is over."""
-    tool = "fetch-" + "very-" * 12 + "long"
-    short = "mcp__my_files__" + "fetch_very_very" + "_0a1b2c3d"
-    state = _state(negative=True, target_tool=f"mcp__my-files__{tool}")
+_LONG_TOOL = "fetch-" + "very-" * 12 + "long"
+# What `createMcpToolName` of pi 1.11.0 makes of it, on `my-files`.
+_LONG_TOOL_IN_PI = "mcp__my_files__fetch_very_very_very_very_very_very_very_102f6584"
 
-    assert not _request(state, ("codemode", {"code": "…"}))
-    assert not _nested(state, short, {})
-    assert _emit(
-        state,
-        {
-            "type": "tool_execution_end",
-            "toolCallId": "c0/1",
-            "toolName": short,
-            "result": {"content": [], "details": {"server": "my-files", "tool": tool}},
-            "isError": False,
-            "durationMs": 1,
-        },
+
+@pytest.mark.parametrize("server", ["my-files", "*"])
+@pytest.mark.parametrize("negative", [False, True])
+def test_a_shortened_target_is_recognized_as_it_is_called(server, negative):
+    """Pi cuts names at 64 characters and ends them in a hash."""
+    state = _state(negative=negative, target_tool=f"mcp__{server}__{_LONG_TOOL}")
+
+    assert _nested(state, _LONG_TOOL_IN_PI, {})
+
+    assert state.tool_names.canonical(_LONG_TOOL_IN_PI) == (
+        f"mcp__my-files__{_LONG_TOOL}"
     )
-    calls = list(iter_tool_calls(build_run_result(state, 0.0, "").trajectory))
-    assert calls[-1].name == f"mcp__my-files__{tool}"
+
+
+def test_another_shortened_name_is_recognized_by_the_result():
+    names = ToolNames(["my-files"])
+
+    names.learn(_LONG_TOOL_IN_PI, {"server": "my-files", "tool": _LONG_TOOL})
+
+    assert names.canonical(_LONG_TOOL_IN_PI) == f"mcp__my-files__{_LONG_TOOL}"

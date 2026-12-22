@@ -15,10 +15,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _KEPT_EVENTS = frozenset(
-    {"message_end", "tool_execution_start", "tool_execution_end", "auto_retry_start"}
+    {
+        "message_end",
+        "tool_execution_start",
+        "tool_execution_end",
+        "auto_retry_start",
+        "compaction_end",
+    }
 )
-"""The events a trajectory is built from. The rest are partial versions of
-these, or repeat them."""
+"""The events a trajectory and its metrics are built from. The rest are partial
+versions of these, or repeat them."""
 
 
 @dataclass

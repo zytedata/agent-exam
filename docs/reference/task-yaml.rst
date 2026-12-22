@@ -604,7 +604,7 @@ names of tools, and do not work here.
     are not listed. ``read`` is added when there are skills to load, and
     ``codemode`` when there are MCP servers, whose tools are called through it.
     Without a list the agent has Pi's defaults: ``read``, ``bash``, ``edit`` and
-    ``write``.
+    ``write``. With an empty one it has none of them.
 
 Entries can also amend the defaults instead of replacing them, if all of them
 start with ``+`` or ``-``: ``["-bash", "+grep"]``.

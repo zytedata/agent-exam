@@ -128,6 +128,10 @@ Grading and reports
 
 -   ``show`` exits with status 2 if the run does not have the given suite.
 
+-   Assertions and trigger files that name an MCP tool no longer compare the
+    punctuation in its name, which some harnesses replace. For example,
+    ``mcp_tool_not_called: get-doc`` now fails on a call to ``get_doc``.
+
 Claude Code
 -----------
 

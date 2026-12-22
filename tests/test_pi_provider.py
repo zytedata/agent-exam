@@ -18,7 +18,8 @@ from agent_exam.errors import (
     RateLimitError,
     UsageError,
 )
-from agent_exam.providers.pi.provider import PiProvider
+from agent_exam.judge.dispatch import JudgeCall, call_judge
+from agent_exam.providers.pi.provider import PiProvider, PiTaskConfig
 from agent_exam.runner import RunRequest, run
 from agent_exam.schemas import ToolCallBlock
 
@@ -165,10 +166,48 @@ def test_an_allowlist_keeps_skills_and_mcp_reachable(
     assert _option(pi.seen["argv"], "--tools") == [expected]
 
 
-def test_the_judge_gets_exactly_the_read_only_tools(pi, cwd):
+@pytest.mark.parametrize(
+    ("servers", "expected"),
+    [([], ["--no-tools"]), (["files"], ["--tools", "codemode"])],
+)
+def test_an_empty_allowlist_leaves_no_tools_of_pis_own(pi, cwd, servers, expected):
+    options = PiProvider().task_options(PiTaskConfig(allowed_tools=[]), None, "execute")
+
+    _invoke(cwd, mcp_server_names=servers, **options)
+
+    assert pi.seen["argv"][-len(expected) :] == expected
+
+
+def test_an_empty_allowlist_still_lets_skills_load(pi, cwd):
+    (cwd / ".pi" / "skills" / "probe").mkdir(parents=True)
+
+    _invoke(cwd, allowed_tools=[])
+
+    assert _option(pi.seen["argv"], "--tools") == ["read"]
+
+
+def test_a_judge_is_not_swayed_by_the_files_it_looks_at(pi, cwd):
+    """The agent it judges may have left extensions or instructions there."""
+    (cwd / ".pi" / "skills" / "planted").mkdir(parents=True)
+
     _invoke(cwd, **PiProvider().judge_agent_options())
 
-    assert _option(pi.seen["argv"], "--tools") == ["read,grep,find,ls"]
+    argv = pi.seen["argv"]
+    assert _option(argv, "--tools") == ["read,grep,find,ls"]
+    assert {"--no-approve", "--no-context-files", "--no-skills"} <= set(argv)
+    assert not {"--approve", "--skill"} & set(argv)
+
+
+def test_a_judge_that_only_answers_has_no_tools(pi):
+    pi.behave(_reply("YES"))
+
+    assert (
+        call_judge(JudgeCall(PiProvider(), "", {"extra_args": ["--x"]}), "?") == "YES"
+    )
+
+    argv = pi.seen["argv"]
+    assert argv[-2:] == ["--no-tools", "--x"]
+    assert "--no-approve" in argv
 
 
 # --- the agent directory ------------------------------------------------------
@@ -185,6 +224,7 @@ def test_a_run_sees_none_of_the_developers_customizations(pi, cwd):
             {
                 "defaultProvider": "zai",
                 "defaultModel": "glm-5.3",
+                "httpProxy": "http://proxy:3128",
                 "packages": ["npm:my-extension"],
             }
         )
@@ -197,6 +237,7 @@ def test_a_run_sees_none_of_the_developers_customizations(pi, cwd):
     assert json.loads(seen["files"]["settings.json"]) == {
         "defaultProvider": "zai",
         "defaultModel": "glm-5.3",
+        "httpProxy": "http://proxy:3128",
     }
 
 
@@ -219,6 +260,18 @@ def test_a_relocated_agent_dir_is_where_credentials_come_from(pi, cwd, tmp_path)
     _invoke(cwd, env_overrides={"PI_CODING_AGENT_DIR": str(moved)})
 
     assert pi.seen["files"]["auth.json"] == '{"moved": {}}'
+
+
+def test_of_the_binaries_only_the_search_tools_are_shared(pi, cwd):
+    """A managed install keeps its `pi` launcher there too, which looks for the
+    rest of the install next to it."""
+    (pi.agent_dir / "bin").mkdir()
+    for name in ("rg", "fd", "pi"):
+        (pi.agent_dir / "bin" / name).write_text("")
+
+    _invoke(cwd)
+
+    assert sorted(pi.seen["dirs"]["bin"]) == ["fd", "rg"]
 
 
 @pytest.mark.parametrize("settings", ["{ not json", "[]"])
@@ -344,7 +397,16 @@ def test_a_failed_request_is_an_error_despite_the_zero_exit(pi, cwd):
 
 
 @pytest.mark.parametrize(
-    "error", ["429: slow down", "529: busy", "Rate limit reached", "Overloaded"]
+    "error",
+    [
+        "429: slow down",
+        "529: busy",
+        "Rate limit reached",
+        "Overloaded",
+        "Throttling error: Too many tokens, please wait before trying again.",
+        'OpenAI API error (429): {"code":"slow_down"}',
+        "Request rate increased too quickly",
+    ],
 )
 def test_rate_limits_are_told_apart_for_the_retry_loop(pi, cwd, error):
     pi.behave(_failure(error))

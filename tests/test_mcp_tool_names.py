@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from agent_exam.mcp import canonical_tool_name, canonicalize_tool_names
+from agent_exam.mcp import (
+    canonical_tool_name,
+    canonicalize_tool_names,
+    is_mcp_tool_target,
+    mcp_tool_target,
+    settles_tool_trigger,
+)
 from agent_exam.schemas import ToolCallBlock, Turn
 
 
@@ -66,3 +72,31 @@ def test_renaming_reaches_subagent_calls():
     assert parent[0].name == "mcp__files__read"
     assert parent[1].name == "task"
     assert parent[1].subagent[0].content[0].name == "mcp__remote__search"
+
+
+@pytest.mark.parametrize("server", ["files", None])
+@pytest.mark.parametrize("called", ["get-doc.v2", "get_doc_v2", "get-doc_v2"])
+def test_punctuation_does_not_tell_tools_apart(called, server):
+    """Some harnesses replace it, and the original is not always known."""
+    target = mcp_tool_target("get-doc.v2", server)
+    name = f"mcp__files__{called}"
+
+    assert is_mcp_tool_target(name, target)
+    assert settles_tool_trigger(name, target, negative=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "server"),
+    [
+        ("mcp__other__get_doc", "files"),
+        ("mcp__my_files__get_doc", "my-files"),
+        ("mcp__files__get_docs", "files"),
+        ("mcp__files__get_docs", None),
+        ("get_doc", None),
+    ],
+)
+def test_another_tool_or_server_is_not_the_target(name, server):
+    target = mcp_tool_target("get-doc", server)
+
+    assert not is_mcp_tool_target(name, target)
+    assert not settles_tool_trigger(name, target, negative=True)

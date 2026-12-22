@@ -120,6 +120,9 @@ read-only inspection surface depends on the harness:
   read-only, no-network permission profile and ``command_execution``. It can
   still run arbitrary read-only shell commands inside that sandbox.
 
+Pi would also load extensions and instructions from that directory, which the
+agent being judged could have put there, so for the judge it does not.
+
 It costs more per verdict than ``judge`` — a multi-turn loop instead of a
 one-shot call — so the rule of thumb holds: deterministic ``file_exists`` and
 ``file_contains`` when the check is a hard fact, plain ``judge`` when

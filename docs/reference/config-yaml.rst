@@ -237,7 +237,8 @@ provider, as in ``opencode-go/deepseek-v4.1-flash``; ``pi --list-models`` prints
 the ones you can use.
 
 Each attempt runs under a temporary Pi agent directory that holds only your
-credentials, your model definitions and your default model. The rest of
+credentials, your model definitions, your default model and your proxy and
+connection timeout settings. The rest of
 :file:`~/.pi/agent` stays out of the run, and so do the skills in
 :file:`~/.agents/skills`. Pass whatever a run does need through ``extra_args``:
 
@@ -453,10 +454,11 @@ failing.
 
 Assertions grade MCP tool calls through ``mcp_tool_called``,
 ``mcp_tool_not_called`` and ``first_mcp_tool``, naming the tool as the server
-announces it, whichever harness ran. Under the hood every call is spelled
-``mcp__<server>__<tool>``, so a server name is limited to letters, digits,
-``-`` and ``_``, the last of which can neither be doubled nor sit at either
-end.
+announces it, whichever harness ran. Punctuation in the tool's name is not
+compared, as ``get-doc`` against ``get_doc``: some harnesses replace it. Under
+the hood every call is spelled ``mcp__<server>__<tool>``, so a server name is
+limited to letters, digits, ``-`` and ``_``, the last of which can neither be
+doubled nor sit at either end.
 
 A full example
 ==============

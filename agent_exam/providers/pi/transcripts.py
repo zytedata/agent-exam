@@ -17,6 +17,7 @@ from ..content_blocks import summarize_block
 from .skill_detect import explicit_skill, skills_read_by
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from .stream_parser import StreamState
@@ -39,7 +40,7 @@ def build_run_result(
     messages = assistant_messages(state.events)
     return RunResult(
         trajectory=trajectory,
-        metrics=_build_metrics(wall_time_seconds, trajectory, messages),
+        metrics=_build_metrics(wall_time_seconds, trajectory, state.events),
         raw_transcript_path=raw_transcript_path,
         model=next(filter(None, map(_model_id, messages)), None),
     )
@@ -113,7 +114,7 @@ def _build_trajectory(events: list[dict], tool_names: ToolNames) -> list[Turn]:
             )
             turn.content.insert(turn.content.index(last_nested[parent]) + 1, block)
             calls[block.tool_use_id] = last_nested[parent] = block
-        else:  # tool_execution_end
+        elif kind == "tool_execution_end":
             call = calls.get(event.get("toolCallId") or "")
             if call is not None:
                 _record_result(call, event)
@@ -206,10 +207,23 @@ def _record_result(call: ToolCallBlock, event: dict) -> None:
         call.status = "error"
 
 
+def _usages(events: list[dict]) -> Iterator[dict]:
+    """Yield the usage of every model call: those of the agent, those its tools
+    made, and those that summarized a conversation grown too long."""
+    for event in events:
+        if event["type"] == "message_end":
+            source = event.get("message")
+        elif event["type"] == "compaction_end":
+            source = event.get("result")
+        else:
+            continue
+        yield (source or {}).get("usage") or {}
+
+
 def _build_metrics(
-    wall_time_seconds: float, trajectory: list[Turn], messages: list[dict]
+    wall_time_seconds: float, trajectory: list[Turn], events: list[dict]
 ) -> Metrics:
-    usages = [message.get("usage") or {} for message in messages]
+    usages = list(_usages(events))
     tokens = [_tokens(usage) for usage in usages]
     costs = [
         usage["cost"]["total"]
@@ -225,7 +239,8 @@ def _build_metrics(
             cache_read=sum(t.cache_read for t in tokens),
         ),
         cost_usd=sum(costs) if costs else None,
-        peak_context=max((u.get("totalTokens") or 0 for u in usages), default=0),
+        # Of the agent's own calls: a tool's usage can add up several.
+        peak_context=max((turn.context or 0 for turn in trajectory), default=0),
         turn_count=sum(turn.role == "assistant" for turn in trajectory),
         n_tool_calls=len(statuses),
         n_tool_errors=statuses.count("error"),
