@@ -5,6 +5,7 @@ run stops it, after the outcomes that are in."""
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import signal
 import threading
 from concurrent.futures import Future
@@ -186,6 +187,44 @@ def test_an_interrupt_ends_the_workers(monkeypatch):
     # Another one must not break off the wait for them.
     assert fake_pool.sigint_handler == signal.SIG_IGN
     assert signal.getsignal(signal.SIGINT) == handler
+
+
+class _StartingWorker:
+    """Is not there yet for the first of the signals."""
+
+    signals = 0
+
+    def terminate(self):
+        self.signals += 1
+
+    def join(self, timeout):
+        pass
+
+    def is_alive(self):
+        return self.signals < 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="ends the process of a real worker")
+def test_a_worker_that_misses_the_signal_gets_another():
+    workers = {_StartingWorker(), _StartingWorker()}
+    pool._end_workers(workers)
+    assert [worker.signals for worker in workers] == [2, 2]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_a_worker_is_ended_however_early():
+    """With a handler for the signal in this process, as `main` installs."""
+    handler = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    try:
+        workers = {
+            mp.get_context("spawn").Process(target=signal.pause) for _ in range(5)
+        }
+        for worker in workers:
+            worker.start()
+        pool._end_workers(workers)
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+    assert {worker.exitcode for worker in workers} == {-signal.SIGTERM}
 
 
 class _Exit(BaseException):

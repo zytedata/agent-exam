@@ -54,6 +54,7 @@ from .trajectory_walk import iter_tool_calls
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from multiprocessing.process import BaseProcess
 
     from .providers.base import Provider
 
@@ -782,6 +783,22 @@ def _signals_ignored() -> Iterator[None]:
             signal.signal(signum, handler)
 
 
+def _end_workers(workers: set[BaseProcess]) -> None:
+    """Have *workers* exit along with the harnesses they run, and wait for it.
+
+    Each is told until it does: a process that was forked but does not run its
+    own program yet still has the signal handlers of this one, and drops the
+    signal.
+    """
+    for worker in workers:
+        end_worker(worker)
+    for worker in workers:
+        worker.join(timeout=0.5)
+        while worker.is_alive():
+            end_worker(worker)
+            worker.join(timeout=0.5)
+
+
 def _run_in_pool(
     run: _RunContext,
     plan: PoolPlan,
@@ -809,9 +826,8 @@ def _run_in_pool(
         except BaseException as exc:
             # Cancelling alone would let every worker finish the attempt it is
             # at, and start those already handed to it.
-            for worker in set(mp.active_children()) - not_ours:
-                end_worker(worker)
             with _signals_ignored():
+                _end_workers(set(mp.active_children()) - not_ours)
                 pool.shutdown(cancel_futures=True)
             if isinstance(exc, (RunError, BrokenProcessPool)):
                 yield from _finished(pending, run.paths)
