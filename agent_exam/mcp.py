@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 from .config import McpOAuth, McpStdioServer
 from .errors import UsageError
-from .mcp_client import McpClientError, list_tools
 from .oauth import expires_in, has_login, post, refresh_login
 from .schemas import CheckResult
 from .trajectory_walk import iter_tool_calls
@@ -266,7 +265,7 @@ class ToolInventory:
 
 
 def tool_inventory(
-    cfg: Config, names: Iterable[str], *, timeout: float = 20.0
+    cfg: Config, names: Iterable[str], *, timeout: float = 30.0
 ) -> ToolInventory:
     """Ask each server in *names* for its tools.
 
@@ -275,6 +274,9 @@ def tool_inventory(
     cannot be resolved or answered lands in ``errors`` rather than failing
     the lot: the others' listings are still worth checking against.
     """
+    # Not at the top, as importing the MCP SDK is slow.
+    from .mcp_client import McpClientError, list_tools
+
     inventory = ToolInventory()
     for name in sorted(set(names)):
         try:
