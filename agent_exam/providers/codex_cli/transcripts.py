@@ -852,7 +852,7 @@ def _session_ts(event: dict) -> float | None:
     if not isinstance(ts, str):
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(ts).timestamp()
     except ValueError:
         return None
 

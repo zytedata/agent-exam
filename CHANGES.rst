@@ -5,6 +5,8 @@ Changes
 0.3.1 (unreleased)
 ==================
 
+-   Dropped support for Python 3.10, which no longer gets security fixes.
+
 -   ``doctor`` and the runner now check that the tools ``kind: trigger``
     tasks target exist, by asking each MCP server the tasks attach for its
     tools. A target no attached server serves is a FAIL, with the closest

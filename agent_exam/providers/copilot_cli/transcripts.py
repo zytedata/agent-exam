@@ -177,7 +177,7 @@ def _ts(event: dict) -> float | None:
         try:
             from datetime import datetime
 
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(ts)
             return dt.timestamp()
         except Exception:
             return None
