@@ -130,8 +130,9 @@ Common fields
 
 ``judge_model``
     Model used by ``judge:`` and ``judge_agent:`` assertions on this harness.
-    When unset, the harness's own default model is used where supported;
-    configure it explicitly for stable judge behavior.
+    When unset, ``default_model`` is used, and without that the harness's own
+    default model where supported; configure it explicitly for stable judge
+    behavior.
 
 ``model_aliases``
     Short alias to full model id. Used to resolve both ``--model`` and
@@ -201,7 +202,7 @@ sandbox. Two things worth knowing:
 No harness-specific fields beyond the common ones; the per-task
 ``allowed_tools`` is the knob that matters. Three things worth knowing:
 
-- Model names use dots (``claude-opus-4.8``), not hyphens.
+- Model names use dots (``claude-opus-5.5``), not hyphens.
 - ``cost_usd`` is always null, displayed as ``?``, because Copilot CLI does not
   report cost. Output token counts are tracked per turn, and
   ``metrics.raw["premium_requests"]`` holds the number of premium LLM requests
