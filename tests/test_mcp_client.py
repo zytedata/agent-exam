@@ -91,9 +91,13 @@ def test_reports_a_server_that_does_not_read():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
-@pytest.mark.parametrize("script", ['"$@"; true', '"$@" <&0 & exit 0'])
+@pytest.mark.parametrize("script", ['"$@"; true', 'exec 3<&0; "$@" <&3 & exit 0'])
 def test_a_server_behind_a_wrapper_is_stopped(tmp_path, script):
-    """Whether the wrapper is still there at the end or has long exited."""
+    """Whether the wrapper is still there at the end or has long exited.
+
+    The latter passes its stdin on as another descriptor, as dash replaces that
+    of a background command with /dev/null.
+    """
     pid_file = tmp_path / "pid"
     command = _stdio("stay", str(pid_file))
     args = ["-c", script, "sh", command["command"], *command["args"]]
