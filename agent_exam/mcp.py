@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import threading
 import time
@@ -10,6 +9,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from .config import McpOAuth, McpStdioServer
+from .env_refs import PROJECT_ROOT_VAR, env_refs, expand_env_refs
 from .errors import UsageError
 from .oauth import expires_in, has_login, post, refresh_login
 from .schemas import CheckResult
@@ -25,36 +25,15 @@ if TYPE_CHECKING:
     from .schemas import RunResult, Turn
     from .tasks import Task
 
-_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
-_PROJECT_ROOT_VAR = "PROJECT_ROOT"
-
-
-def _expand_env_refs(value: str, where: str, project_root: Path) -> str:
-    """Substitute ``${VAR}`` references from the parent environment.
-
-    ``${PROJECT_ROOT}`` is a builtin, resolved from *project_root* instead —
-    it takes priority over an OS environment variable of the same name, so a
-    stdio server's ``command``/``args`` can reference this repo's own root
-    without the user having to export anything.
-    """
-
-    def replace(match: re.Match) -> str:
-        name = match.group(1)
-        if name == _PROJECT_ROOT_VAR:
-            return str(project_root)
-        try:
-            return os.environ[name]
-        except KeyError:
-            raise UsageError(
-                f"{where}: ${{{name}}} is not set in the environment"
-            ) from None
-
-    return _ENV_REF.sub(replace, value)
-
-
-def _env_refs(value: str) -> list[str]:
-    return _ENV_REF.findall(value)
+def _resolves_command(command: str, project_root: Path) -> bool:
+    """Whether *command* names an executable. One that refers to an unset
+    variable passes, as that is reported on its own."""
+    try:
+        command = expand_env_refs(command, "command", project_root)
+    except UsageError:
+        return True
+    return shutil.which(command) is not None
 
 
 def _oauth_ref_values(oauth: McpOAuth) -> tuple[str, ...]:
@@ -67,18 +46,18 @@ def _fetch_oauth_token(
 ) -> tuple[str, int | None]:
     """Run *oauth*'s client credentials grant and return the access token
     and its lifetime."""
-    token_url = _expand_env_refs(oauth.token_url, f"{where}.token_url", project_root)
+    token_url = expand_env_refs(oauth.token_url, f"{where}.token_url", project_root)
     body = {
         "grant_type": "client_credentials",
-        "client_id": _expand_env_refs(
+        "client_id": expand_env_refs(
             oauth.client_id, f"{where}.client_id", project_root
         ),
-        "client_secret": _expand_env_refs(
+        "client_secret": expand_env_refs(
             oauth.client_secret, f"{where}.client_secret", project_root
         ),
     }
     if oauth.scope:
-        body["scope"] = _expand_env_refs(oauth.scope, f"{where}.scope", project_root)
+        body["scope"] = expand_env_refs(oauth.scope, f"{where}.scope", project_root)
     payload = post(token_url, body, where)
     token = payload.get("access_token")
     if not token:
@@ -89,15 +68,14 @@ def _fetch_oauth_token(
 
 
 # The access token of each OAuth server, by server name, as
-# ``{"token", "lifetime", "renew_at"}``. A run replaces both of these with
-# proxies its pool workers share, so that the whole run mints through one
+# ``{"token", "lifetime", "expires_at"}``. The pool workers of a run replace
+# both of these with proxies they share, so that they all mint through one
 # cache under one lock; on their own they serve a single process.
 _TOKENS: MutableMapping[str, dict] = {}
 _TOKEN_LOCK: AbstractContextManager = threading.Lock()
 
-# The share of a token's life to spend before minting the next one, leaving
-# the attempt it is minted for room to finish under it.
-_RENEW_AT = 0.8
+# The share of its life a token has left when it is as good as a new one.
+_FRESH = 0.8
 
 
 def use_token_cache(
@@ -112,6 +90,11 @@ def use_token_cache(
     """
     global _TOKENS, _TOKEN_LOCK
     _TOKENS, _TOKEN_LOCK = tokens, lock
+
+
+def held_tokens() -> dict[str, dict]:
+    """The tokens minted so far, to start another process's cache from."""
+    return dict(_TOKENS)
 
 
 def token_lifetimes() -> dict[str, int]:
@@ -133,28 +116,41 @@ def oauth_servers(cfg: Config, names: list[str] | None = None) -> list[str]:
     return [name for name, s in _selected(cfg, names).items() if s.oauth is not None]
 
 
-def _live_token(name: str) -> dict | None:
+def renew_tokens(cfg: Config, names: list[str] | None, budget: float) -> None:
+    """Have every selected OAuth server hold a token that is good for *budget*
+    seconds, or, if its tokens are shorter-lived than that, a fresh one."""
+    for name in oauth_servers(cfg, names):
+        _oauth_token(cfg.mcp_servers[name], name, cfg.project_root, budget)
+
+
+def _live_token(name: str, budget: float) -> dict | None:
     entry = _TOKENS.get(name)
-    if entry is None:
-        return None
-    renew_at = entry["renew_at"]
-    return None if renew_at is not None and time.time() >= renew_at else entry
+    if entry is None or entry["lifetime"] is None:
+        return entry
+    left = entry["expires_at"] - time.time()
+    # Without the second bound a token that never lasts for the budget would
+    # be minted anew for each of the attempts that start together.
+    return entry if left > min(budget, entry["lifetime"] * _FRESH) else None
 
 
-def _oauth_token(server: McpServerConfig, name: str, project_root: Path) -> str:
-    """The access token for *server*, minted when the held one is spent.
+def _oauth_token(
+    server: McpServerConfig, name: str, project_root: Path, budget: float = 0
+) -> str:
+    """The access token for *server*, minted when the held one does not last
+    for *budget* seconds.
 
     A grant that declares no lifetime is taken to outlast the run, since
     there is nothing to say when to mint the next one.
     """
-    entry = _live_token(name)
+    entry = _live_token(name, budget)
     if entry is not None:
         return entry["token"]
     where = f"mcp_servers.{name}.oauth"
     with _TOKEN_LOCK:
         # Another process may have minted while this one waited for the lock.
-        entry = _live_token(name)
+        entry = _live_token(name, budget)
         if entry is None:
+            requested_at = time.time()
             if server.oauth.client_secret is not None:
                 token, lifetime = _fetch_oauth_token(server.oauth, where, project_root)
             else:
@@ -162,9 +158,7 @@ def _oauth_token(server: McpServerConfig, name: str, project_root: Path) -> str:
             entry = {
                 "token": token,
                 "lifetime": lifetime,
-                "renew_at": None
-                if lifetime is None
-                else time.time() + lifetime * _RENEW_AT,
+                "expires_at": requested_at + (lifetime or 0),
             }
             _TOKENS[name] = entry
     return entry["token"]
@@ -184,7 +178,7 @@ def resolve_servers(cfg: Config, names: list[str] | None = None) -> dict[str, di
     variable is unset, so a missing credential surfaces before the agent
     runs rather than as a tool failure mid-task. A stdio server's
     ``command``/``args`` also get ``${PROJECT_ROOT}`` expanded, the builtin
-    ``${VAR}`` case handled by :py:func:`_expand_env_refs`.
+    ``${VAR}`` case handled by :py:func:`expand_env_refs`.
 
     A server carrying ``oauth`` obtains its access token here — from the
     client credentials grant, or by refreshing its stored login — and exports
@@ -204,17 +198,17 @@ def resolve_servers(cfg: Config, names: list[str] | None = None) -> dict[str, di
             # Optional in the MCP JSON everyone copy-pastes, and rejected
             # by some harnesses' own config schemas.
             data.pop("type")
-            data["command"] = _expand_env_refs(
+            data["command"] = expand_env_refs(
                 data["command"], f"mcp_servers.{name}.command", cfg.project_root
             )
             data["args"] = [
-                _expand_env_refs(v, f"mcp_servers.{name}.args[{i}]", cfg.project_root)
+                expand_env_refs(v, f"mcp_servers.{name}.args[{i}]", cfg.project_root)
                 for i, v in enumerate(data["args"])
             ]
         for key in ("env", "headers"):
             if key in data:
                 data[key] = {
-                    k: _expand_env_refs(
+                    k: expand_env_refs(
                         v, f"mcp_servers.{name}.{key}.{k}", cfg.project_root
                     )
                     for k, v in data[key].items()
@@ -381,6 +375,25 @@ def _planned(cfg: Config, tasks: Iterable[Task]) -> dict[str, McpServerConfig]:
     return _selected(cfg, sorted(names))
 
 
+def _login_problem(servers: dict[str, McpServerConfig]) -> str | None:
+    """What keeps the stored logins from serving *servers*, if anything."""
+    try:
+        not_logged_in = sorted(
+            name
+            for name, server in servers.items()
+            if server.oauth is not None
+            and server.oauth.client_secret is None
+            and not has_login(server.url)
+        )
+    except UsageError as exc:
+        return str(exc)
+    if not not_logged_in:
+        return None
+    return "not logged in: " + ", ".join(
+        f"{name} (run `agent-exam mcp login {name}`)" for name in not_logged_in
+    )
+
+
 def preflight(
     cfg: Config, provider: Provider, tasks: Iterable[Task] | None = None
 ) -> list[CheckResult]:
@@ -437,7 +450,8 @@ def preflight(
     missing_cmd = sorted(
         name
         for name, server in servers.items()
-        if isinstance(server, McpStdioServer) and not shutil.which(server.command)
+        if isinstance(server, McpStdioServer)
+        and not _resolves_command(server.command, cfg.project_root)
     )
     if missing_cmd:
         results.append(
@@ -467,8 +481,8 @@ def preflight(
                 *getattr(server, "headers", {}).values(),
                 *(_oauth_ref_values(server.oauth) if server.oauth is not None else ()),
             )
-            for var in _env_refs(value)
-            if var != _PROJECT_ROOT_VAR
+            for var in env_refs(value)
+            if var != PROJECT_ROOT_VAR
             and var not in oauth_vars
             and var not in os.environ
         }
@@ -482,27 +496,13 @@ def preflight(
             )
         )
 
-    not_logged_in = sorted(
-        name
-        for name, server in servers.items()
-        if server.oauth is not None
-        and server.oauth.client_secret is None
-        and not has_login(server.url)
-    )
-    if not_logged_in:
+    login_problem = _login_problem(servers)
+    if login_problem:
         results.append(
-            CheckResult(
-                name="mcp server logins",
-                status="FAIL",
-                hint="not logged in: "
-                + ", ".join(
-                    f"{name} (run `agent-exam mcp login {name}`)"
-                    for name in not_logged_in
-                ),
-            )
+            CheckResult(name="mcp server logins", status="FAIL", hint=login_problem)
         )
 
-    if not problems and not missing_cmd and not missing_vars and not not_logged_in:
+    if not problems and not missing_cmd and not missing_vars and not login_problem:
         results.append(
             CheckResult(
                 name="mcp servers",

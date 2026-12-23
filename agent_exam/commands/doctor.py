@@ -6,9 +6,10 @@ of checks:
 
 - **Framework side** (always run): project root, config parses, evals
   dir exists + writable.
-- **Provider side**: provider preflight checks plus a real harness round-trip
-  against the configured judge model to verify auth + the full stream
-  pipeline. Costs a fraction of a cent; skip with ``--no-llm``.
+- **Provider side**: preflight checks of the harness under evaluation, and of
+  the one the judge runs on when that is another, plus a real round-trip
+  through each to verify auth, the judge model and the full stream pipeline.
+  Costs a fraction of a cent; skip with ``--no-llm``.
 
 Exit codes: 0 all-OK, 2 any FAIL. WARN is informational.
 """
@@ -17,12 +18,15 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
 from ..config import Config, find_project_root, load_config
 from ..errors import UsageError
 from ..hooks import call_pre_run_hook
+from ..judge import build_judge_call
+from ..judge.format_trajectory import final_output_text
 from ..mcp import preflight as mcp_preflight
 from ..providers import get_provider
 from ..providers.skill_staging import discover_skills
@@ -30,6 +34,9 @@ from ..schemas import CheckResult
 from ..tasks import list_suites
 from ..validation import validate_suite
 from ._format import fmt_cost
+
+if TYPE_CHECKING:
+    from ..providers.base import Provider
 
 
 def run(no_llm: bool = False, provider: str | None = None) -> int:
@@ -49,7 +56,7 @@ def run(no_llm: bool = False, provider: str | None = None) -> int:
         results.extend(_suite_checks(cfg))
         results.extend(_provider_checks(cfg, effective_provider))
         if not no_llm:
-            results.extend(_round_trip_check(cfg, effective_provider))
+            results.extend(_round_trip_checks(cfg, effective_provider))
 
     _render(results)
 
@@ -204,58 +211,72 @@ def _suite_checks(cfg: Config) -> list[CheckResult]:
 
 
 def _provider_checks(cfg: Config, provider_name: str) -> list[CheckResult]:
-    try:
-        provider = get_provider(provider_name)
-    except ValueError as exc:
-        return [
-            CheckResult(
-                name=f"{provider_name} provider",
-                status="FAIL",
-                hint=str(exc),
+    checks: list[CheckResult] = []
+    for name in dict.fromkeys([provider_name, cfg.judge.provider or provider_name]):
+        try:
+            provider = get_provider(name)
+        except UsageError as exc:
+            checks.append(
+                CheckResult(name=f"{name} provider", status="FAIL", hint=str(exc))
             )
-        ]
-    return [*provider.preflight(cfg), *mcp_preflight(cfg, provider)]
+            continue
+        checks.extend(provider.preflight(cfg))
+        if name == provider_name:
+            checks.extend(mcp_preflight(cfg, provider))
+    return checks
 
 
-def _provider_or_none(provider_name: str):
+def _provider_or_none(provider_name: str) -> Provider | None:
     try:
         return get_provider(provider_name)
-    except ValueError:
+    except UsageError:
         return None
 
 
 def _omitted_model_label(provider_name: str) -> str | None:
     provider = _provider_or_none(provider_name)
-    if provider is None:
-        return None
-    return getattr(provider, "omitted_model_label", None)
+    return provider.omitted_model_label if provider is not None else None
 
 
-def _round_trip_check(cfg: Config, provider_name: str) -> list[CheckResult]:
-    """Spawn a real provider round-trip to verify auth + stream pipeline end-to-end."""
-    provider_cfg = cfg.provider(provider_name)
+def _round_trip_checks(cfg: Config, provider_name: str) -> list[CheckResult]:
+    """Send a real prompt through the harness under evaluation and through the
+    judge, in one go when the judge runs on that same harness.
+    """
+    harness = _provider_or_none(provider_name)
+    if harness is None or _provider_or_none(cfg.judge.provider or harness.name) is None:
+        return []  # `_provider_checks` has failed it already
+    judge = build_judge_call(cfg, harness)
+    if judge.provider.name == harness.name:
+        return _round_trip_check(cfg, harness, judge.judge_model)
+    provider_cfg = cfg.provider(harness.name)
     model = provider_cfg.resolve_model(
-        provider_cfg.judge_model or provider_cfg.default_model or ""
+        provider_cfg.default_model or provider_cfg.judge_model or ""
     )
-    provider = _provider_or_none(provider_name)
-    omitted_model_label = getattr(provider, "omitted_model_label", None)
-    if not model and not omitted_model_label:
+    return [
+        *_round_trip_check(cfg, harness, model),
+        *_round_trip_check(cfg, judge.provider, judge.judge_model, as_judge=True),
+    ]
+
+
+def _round_trip_check(
+    cfg: Config, provider: Provider, model: str, *, as_judge: bool = False
+) -> list[CheckResult]:
+    """Spawn a real provider round-trip to verify auth + stream pipeline end-to-end.
+
+    *as_judge* leaves out what only the agent under evaluation gets, the MCP
+    servers, and the checks on its session.
+    """
+    provider_cfg = cfg.provider(provider.name)
+    name = f"{provider.name} {'judge ' if as_judge else ''}round-trip"
+    if not model and not provider.omitted_model_label:
         return [
             CheckResult(
-                name=f"{provider_name} round-trip",
+                name=name,
                 status="WARN",
                 hint=(
-                    f"no default_model or judge_model under providers.{provider_name} "
+                    f"no default_model or judge_model under providers.{provider.name} "
                     "— skipping round-trip probe"
                 ),
-            )
-        ]
-    if provider is None:
-        return [
-            CheckResult(
-                name=f"{provider_name} round-trip",
-                status="FAIL",
-                hint=f"unknown provider {provider_name!r}",
             )
         ]
 
@@ -269,12 +290,11 @@ def _round_trip_check(cfg: Config, provider_name: str) -> list[CheckResult]:
             # Attach the configured servers so the probe's own session
             # reports whether each one connects — the cheapest place to
             # catch a server that dies on startup.
-            probe_options = {
-                "extra_args": list(provider_cfg.extra_args),
-                "permission_mode": provider_cfg.permission_mode,
-            }
-            if cfg.mcp_servers:
-                probe_options.update(provider.stage_mcp_config(Path(tmp), cfg))
+            probe_options = {"extra_args": list(provider_cfg.extra_args)}
+            if not as_judge:
+                probe_options["permission_mode"] = provider_cfg.permission_mode
+                if cfg.mcp_servers:
+                    probe_options.update(provider.stage_mcp_config(Path(tmp), cfg))
             result = provider.invoke(
                 prompt="Respond with just the two characters: ok",
                 model=model,
@@ -286,26 +306,27 @@ def _round_trip_check(cfg: Config, provider_name: str) -> list[CheckResult]:
         except Exception as exc:
             return [
                 CheckResult(
-                    name=f"{provider_name} round-trip",
+                    name=name,
                     status="FAIL",
                     hint=f"{type(exc).__name__}: {exc}",
                 )
             ]
 
-    probe_checks = provider.probe_checks(result, cfg) if result is not None else []
-    model_label = model or omitted_model_label or "<provider default>"
+    replied = bool(final_output_text(result.trajectory).strip())
+    model_label = model or provider.omitted_model_label
     return [
         CheckResult(
-            name=f"{provider_name} round-trip",
-            status="OK",
+            name=name,
+            status="OK" if replied else "FAIL",
             hint=(
-                f"{result.metrics.turn_count} turns, "
+                ("" if replied else "the harness ended without a reply; ")
+                + f"{result.metrics.turn_count} turns, "
                 f"wall {result.metrics.wall_time_seconds:.2f}s, "
                 f"cost {fmt_cost(result.metrics.cost_usd)}, "
                 f"model={model_label}"
             ),
         ),
-        *probe_checks,
+        *([] if as_judge else provider.probe_checks(result, cfg)),
     ]
 
 

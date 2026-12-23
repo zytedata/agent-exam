@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import contextlib
+import itertools
+import json
+import re
+import sqlite3
+
+import pytest
+
+from agent_exam.errors import FrameworkError
 from agent_exam.providers.opencode.provider import OpenCodeProvider
 from agent_exam.providers.opencode.stream_parser import StreamState
 from agent_exam.providers.opencode.transcripts import (
-    _attach_skill_invocations,
     _build_trajectory,
     _classify_error,
-    _extract_skill_invocations,
+    _record_skill_invocations,
     _tool_call_from_event,
     build_run_result,
 )
 from agent_exam.schemas import SkillInvocation, TextBlock, ToolCallBlock
+from agent_exam.trajectory_walk import iter_tool_calls
 
 
 def _event(
@@ -109,6 +118,22 @@ def test_simple_text_response():
     assert turns[0].content[0].text == "4"
 
 
+def test_steps_of_one_message_are_one_turn():
+    events = [
+        _step_start("msg_1"),
+        _tool_use("msg_1", "bash", "call_1"),
+        _step_finish("msg_1", reason="tool-calls"),
+        _step_start("msg_1"),
+        _text("msg_1", "done"),
+    ]
+    (turn,), _ = _build_trajectory(events)
+    assert len(turn.content) == 2
+
+
+def test_text_that_belongs_to_no_turn_is_left_out():
+    assert _build_trajectory([_text("msg_1", "4")]) == ([], {})
+
+
 def test_tool_call_then_text():
     events = [
         _step_start("msg_1"),
@@ -143,9 +168,10 @@ def test_tool_status_error():
     assert block.status == "error"
 
 
-def test_tool_status_running_is_aborted():
+@pytest.mark.parametrize("status", ["pending", "running"])
+def test_tool_status_of_an_unfinished_call_is_aborted(status):
     block, _ = _tool_call_from_event(
-        _tool_use("msg_1", "bash", "call_1", status="running")["part"]
+        _tool_use("msg_1", "bash", "call_1", status=status)["part"]
     )
     assert block is not None
     assert block.status == "aborted"
@@ -211,8 +237,7 @@ def test_skill_invocation_extraction():
         _step_finish("msg_2"),
     ]
     turns, _ = _build_trajectory(events)
-    invocations = _extract_skill_invocations(turns, None, OpenCodeProvider())
-    _attach_skill_invocations(turns, invocations)
+    _record_skill_invocations(turns, None, OpenCodeProvider())
     all_inv = [si for t in turns for si in t.skill_invocations]
     assert len(all_inv) == 1
     assert all_inv[0].skill_name == "scrape-codegen"
@@ -237,8 +262,8 @@ def test_skill_md_read_not_counted_as_invocation():
         _step_finish("msg_2"),
     ]
     turns, _ = _build_trajectory(events)
-    invocations = _extract_skill_invocations(turns, None, OpenCodeProvider())
-    assert len(invocations) == 0
+    _record_skill_invocations(turns, None, OpenCodeProvider())
+    assert not any(t.skill_invocations for t in turns)
 
 
 def test_metrics_aggregation():
@@ -397,6 +422,14 @@ def test_turn_started_at_from_step_start_timestamp():
     assert turns[0].started_at == 1777228884531 / 1000.0
 
 
+def test_tool_started_at_is_in_seconds_like_that_of_a_turn():
+    block, _ = _tool_call_from_event(_tool_use("msg_1", "bash", "call_1")["part"])
+
+    assert block is not None
+    assert block.started_at == 1777228884532 / 1000.0
+    assert block.duration_ms == 2
+
+
 def test_turn_tokens_from_step_finish():
     events = [
         _step_start("msg_1"),
@@ -443,3 +476,189 @@ def test_user_prompt_not_duplicated_when_text_event_present():
     turns, _ = _build_trajectory(events, user_prompt="What is 2+2?")
     user_turns = [t for t in turns if t.role == "user"]
     assert len(user_turns) == 1
+
+
+def _write_database(path, sessions: dict[str, list[tuple[str, list[dict]]]]) -> None:
+    """Write an OpenCode database with *sessions*: session id -> messages, each
+    a role and the parts of the message."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clock = itertools.count(1777228884000)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE message (id, session_id, time_created, data)")
+        conn.execute(
+            "CREATE TABLE part (id, message_id, session_id, time_created, data)"
+        )
+        for session_id, messages in sessions.items():
+            for role, parts in messages:
+                message_id = f"msg_{next(clock)}"
+                message = {"role": role, "providerID": "p", "modelID": "m"}
+                conn.execute(
+                    "INSERT INTO message VALUES (?, ?, ?, ?)",
+                    (message_id, session_id, next(clock), json.dumps(message)),
+                )
+                for part in parts:
+                    now = next(clock)
+                    conn.execute(
+                        "INSERT INTO part VALUES (?, ?, ?, ?, ?)",
+                        (f"prt_{now}", message_id, session_id, now, json.dumps(part)),
+                    )
+        conn.commit()
+
+
+def _message(*parts: dict) -> tuple[str, list[dict]]:
+    tokens = {"total": 11, "input": 10, "output": 1}
+    finish = {"type": "step-finish", "reason": "stop", "tokens": tokens, "cost": 0.5}
+    return "assistant", [{"type": "step-start"}, *parts, finish]
+
+
+def _prompt(text: str) -> tuple[str, list[dict]]:
+    return "user", [{"type": "text", "text": text}]
+
+
+def _call(tool: str, call_id: str, input_: dict, **state) -> dict:
+    state = {"status": "completed", "input": input_, "output": "", **state}
+    return {"type": "tool", "tool": tool, "callID": call_id, "state": state}
+
+
+def _task(call_id: str, session_id: str) -> dict:
+    return _call("task", call_id, {}, metadata={"sessionId": session_id})
+
+
+def _result(tmp_path, sessions, **kwargs):
+    data_home = tmp_path / "data"
+    _write_database(data_home / "opencode" / "opencode.db", sessions)
+    state = StreamState(provider=OpenCodeProvider(), session_id="ses_main")
+    return build_run_result(
+        state,
+        wall_time_seconds=1.0,
+        user_prompt="go",
+        env={"XDG_DATA_HOME": str(data_home)},
+        **kwargs,
+    )
+
+
+def test_skill_used_by_a_subagent_is_recorded_on_its_turn(tmp_path):
+    result = _result(
+        tmp_path,
+        {
+            "ses_main": [_message(_task("c1", "ses_sub"))],
+            "ses_sub": [_prompt("p"), _message(_call("skill", "c2", {"name": "s"}))],
+        },
+        stream_detected_skill=SkillInvocation("s", "skill_tool", "c2"),
+    )
+
+    task = result.trajectory[1].content[0]
+    assert result.trajectory[1].skill_invocations == []
+    assert [inv.skill_name for inv in task.subagent[1].skill_invocations] == ["s"]
+
+
+def test_nested_subagent_is_attached_and_counted(tmp_path):
+    result = _result(
+        tmp_path,
+        {
+            "ses_main": [_message(_task("c1", "ses_sub"))],
+            "ses_sub": [_message(_task("c2", "ses_nested"))],
+            "ses_nested": [_message(_call("bash", "c3", {"command": "ls"}))],
+        },
+    )
+
+    names = [call.name for call in iter_tool_calls(result.trajectory)]
+    assert names == ["task", "task", "bash"]
+    assert result.metrics.n_tool_calls == 3
+    assert result.metrics.tokens.input == 30
+    assert result.metrics.cost_usd == 1.5
+    assert result.metrics.peak_context == 11
+
+
+def test_resumed_subagent_is_counted_once(tmp_path):
+    """Both calls name the same session, which holds the turns of both."""
+    text = {"type": "text", "text": "done"}
+    result = _result(
+        tmp_path,
+        {
+            "ses_main": [
+                _message(_task("c1", "ses_sub")),
+                _message(_task("c2", "ses_sub")),
+            ],
+            "ses_sub": [
+                _prompt("one"),
+                _message(text),
+                _message(),
+                _prompt("two"),
+                _message(text),
+            ],
+        },
+    )
+
+    first, second = iter_tool_calls(result.trajectory, include_subagents=False)
+    assert [(turn.role, turn.content[0].text) for turn in first.subagent] == [
+        ("user", "one"),
+        ("assistant", "done"),
+        ("user", "two"),
+        ("assistant", "done"),
+    ]
+    assert second.subagent is None
+    assert result.metrics.tokens.input == 50
+
+
+def test_subagent_without_a_recorded_turn_is_left_out(tmp_path):
+    result = _result(tmp_path, {"ses_main": [_message(_task("c1", "ses_sub"))]})
+
+    assert result.trajectory[1].content[0].subagent is None
+
+
+def test_database_rows_that_are_not_objects_are_skipped(tmp_path):
+    result = _result(
+        tmp_path,
+        {"ses_main": [("assistant", [[], *_message(_call("ls", "c1", {}))[1]])]},
+    )
+    db = tmp_path / "data" / "opencode" / "opencode.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE message SET data = '{'")
+        conn.commit()
+
+    assert result.model == "p/m"
+    assert result.metrics.n_tool_calls == 1
+    # Nothing tells whose parts these are any more.
+    state = StreamState(provider=OpenCodeProvider(), session_id="ses_main")
+    with pytest.raises(FrameworkError, match="has nothing on session ses_main"):
+        build_run_result(state, 1.0, env={"XDG_DATA_HOME": str(tmp_path / "data")})
+
+
+@pytest.mark.parametrize(
+    ("env", "path"),
+    [
+        ({}, "home/.local/share/opencode/opencode.db"),
+        ({"XDG_DATA_HOME": "{tmp}/xdg"}, "xdg/opencode/opencode.db"),
+        (
+            {"XDG_DATA_HOME": "{tmp}/xdg", "OPENCODE_DB": "other.db"},
+            "xdg/opencode/other.db",
+        ),
+        ({"OPENCODE_DB": "{tmp}/a b/x.db"}, "a b/x.db"),
+    ],
+)
+def test_database_is_the_one_opencode_uses_under_its_own_environment(
+    tmp_path, env, path
+):
+    _write_database(tmp_path / path, {"ses_main": [_message(_call("ls", "c1", {}))]})
+    env = {name: value.format(tmp=tmp_path) for name, value in env.items()}
+    state = StreamState(provider=OpenCodeProvider(), session_id="ses_main")
+
+    result = build_run_result(state, 1.0, env={"HOME": str(tmp_path / "home"), **env})
+
+    assert result.metrics.n_tool_calls == 1
+
+
+def test_run_without_a_readable_database_is_an_error(tmp_path):
+    """An empty trajectory would satisfy every assertion that something did
+    not happen."""
+    state = StreamState(provider=OpenCodeProvider(), session_id="ses_main")
+    env = {"XDG_DATA_HOME": str(tmp_path)}
+    path = str(tmp_path / "opencode" / "opencode.db")
+
+    with pytest.raises(FrameworkError, match=re.escape(path)):
+        build_run_result(state, 1.0, env=env)
+
+    # One that was killed can have got no further than starting.
+    result = build_run_result(state, 1.0, env=env, user_prompt="go", interrupted=True)
+    assert [turn.role for turn in result.trajectory] == ["user"]

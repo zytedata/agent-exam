@@ -8,6 +8,8 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
+
 from agent_exam.mcp import connection_check
 from agent_exam.providers.claude_code.stream_parser import StreamState, drain_stream
 
@@ -63,14 +65,13 @@ _COPILOT_INIT = {
 
 
 def test_copilot_stream_records_server_statuses():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch
     from agent_exam.providers.copilot_cli.transcripts import build_run_result
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     _dispatch(json.dumps(_COPILOT_INIT), state)
 
     assert state.mcp_server_status == {"files": "connected", "remote": "failed"}
@@ -150,6 +151,66 @@ def test_opencode_connected_status_does_not_regress_on_a_stray_found_line():
     assert state.mcp_server_status == {"files": "connected"}
 
 
+_OPENCODE_1_17_LOGS = """\
+timestamp=2026-12-22T10:00:00.000Z level=INFO run=4f1c message=init key=files
+timestamp=2026-12-22T10:00:01.000Z level=WARN run=4f1c message="server unavailable" \
+key=dead type=local status=failed
+timestamp=2026-12-22T10:00:01.000Z level=WARN run=4f1c message="server unavailable" \
+key=private type=remote status=needs_auth
+timestamp=2026-12-22T10:00:09.000Z level=WARN run=4f1c message="MCP connection closed" \
+server=files
+"""
+
+
+def test_opencode_1_17_logs_name_the_servers_that_are_unavailable():
+    from agent_exam.providers.dummy import DummyProvider
+    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
+
+    state = StreamState(provider=DummyProvider())
+    state.mcp_server_names = ("files", "dead", "private")
+    drain_stderr(io.BytesIO(_OPENCODE_1_17_LOGS.encode()), state)
+
+    assert state.mcp_server_status == {
+        "files": "connected",
+        "dead": "failed",
+        "private": "needs_auth",
+    }
+    tail = bytes(state.stderr_tail).decode()
+    assert "level=INFO" not in tail
+    assert tail.count("level=WARN") == 3
+
+
+@pytest.mark.parametrize(
+    ("written", "in_tail"),
+    [
+        (b"timest", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=IN", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=INFO run=1", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=WARN run=1", True),
+    ],
+)
+def test_opencode_1_17_partial_line_waits_for_its_level(written, in_tail):
+    from agent_exam.providers.dummy import DummyProvider
+    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
+
+    state = StreamState(provider=DummyProvider())
+    tail_while_pending = []
+
+    class _Pipe:
+        chunks = iter([written, None])
+
+        def read1(self, size):
+            chunk = next(self.chunks)
+            if chunk is None:
+                tail_while_pending.append(bytes(state.stderr_tail))
+                return b""
+            return chunk
+
+    drain_stderr(_Pipe(), state)
+
+    assert tail_while_pending == [written if in_tail else b""]
+
+
 def test_codex_drops_the_path_alias_warning_from_the_stderr_tail():
     """A staged CODEX_HOME is always a temp dir, so codex warns on every run
     and would otherwise be the whole tail of an unrelated failure."""
@@ -227,7 +288,8 @@ def test_codex_stderr_tail_captures_bytes_before_a_trailing_newline_arrives():
     import threading
     import time
 
-    from agent_exam.providers.codex_cli.stream_parser import StreamState, drain_stderr
+    from agent_exam.providers.codex_cli.stream_parser import StreamState
+    from agent_exam.providers.harness_run import drain_stderr
 
     read_fd, write_fd = os.pipe()
     state = StreamState()

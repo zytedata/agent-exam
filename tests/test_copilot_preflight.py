@@ -21,6 +21,12 @@ def _uncached_personal_mcp_servers():
     _personal_mcp_servers.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _default_locations(monkeypatch):
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    monkeypatch.delenv("COPILOT_SKILLS_DIRS", raising=False)
+
+
 def _fake_copilot(monkeypatch, mcp_servers=()):
     """Stand in for both `copilot --version` and `copilot mcp list --json`."""
 
@@ -89,6 +95,40 @@ def test_global_skills_discovers_installed_plugin_skills(tmp_path, monkeypatch):
     provider = CopilotCliProvider()
     skills = provider.get_global_skills()
     assert skills == ["scrape-codegen", "scrape-create-spider"]
+
+
+def _add_skill(root, name):
+    (root / name).mkdir(parents=True)
+    (root / name / "SKILL.md").write_text("# skill")
+
+
+def test_global_skills_shared_with_other_agents(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _add_skill(tmp_path / ".copilot" / "skills", "own")
+    _add_skill(tmp_path / ".agents" / "skills", "shared")
+    assert CopilotCliProvider().get_global_skills() == ["own", "shared"]
+
+
+def test_global_skills_of_another_copilot_home(tmp_path, monkeypatch):
+    """Copilot CLI then leaves out both of the places under the user's home."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "other"))
+    _add_skill(tmp_path / ".copilot" / "skills", "own")
+    _add_skill(tmp_path / ".agents" / "skills", "shared")
+    _add_skill(tmp_path / "other" / "skills", "configured")
+    _add_skill(
+        tmp_path / "other" / "installed-plugins" / "market" / "plugin" / "skills",
+        "installed",
+    )
+    assert CopilotCliProvider().get_global_skills() == ["configured", "installed"]
+
+
+def test_global_skills_in_custom_directories(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _add_skill(tmp_path / "one", "first")
+    _add_skill(tmp_path / "two", "second")
+    monkeypatch.setenv("COPILOT_SKILLS_DIRS", f"{tmp_path / 'one'}, ~/two,")
+    assert CopilotCliProvider().get_global_skills() == ["first", "second"]
 
 
 # --- preflight global-skills check ------------------------------------------

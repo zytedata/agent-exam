@@ -78,5 +78,6 @@ Two outcomes are worth calling out:
     :ref:`assertion-meta-fields`.
 
 ``unexpected_pass``
-    Flips up when a ``known_issue`` assertion starts passing; a hint that the
-    annotation can be removed. Informational.
+    A task marked as a ``known_issue`` passed; a hint that the annotation can be
+    removed. Informational. When only an assertion is marked, that assertion is
+    shown as ``[UNEXPECTED-PASS]`` instead.

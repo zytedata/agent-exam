@@ -8,12 +8,15 @@ calls these; other providers implement their own equivalents if needed.
 from __future__ import annotations
 
 import json
-import re
-from pathlib import Path
+import os
+from typing import TYPE_CHECKING
 
 from ...schemas import CheckResult
 from .blocked_plugins import blocked_skills_in_listing
-from .transcripts import skill_listing
+from .transcripts import config_dir, skill_listing
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def hermetic_check(transcript_path: Path | None) -> CheckResult:
@@ -27,7 +30,8 @@ def hermetic_check(transcript_path: Path | None) -> CheckResult:
     - Attachment types that would carry memory (`auto_memory`,
       `user_memory`, `claude_md`, `memory`).
     - A distinctive sentinel phrase pulled from the caller's
-      most-recent `~/.claude/projects/*/memory/*.md` file.
+      most-recent `projects/*/memory/*.md` file under Claude Code's
+      config directory.
     """
     if transcript_path is None or not transcript_path.exists():
         return CheckResult(
@@ -39,7 +43,7 @@ def hermetic_check(transcript_path: Path | None) -> CheckResult:
     offenders: list[str] = []
     leaky_attachment_types = {"auto_memory", "user_memory", "claude_md", "memory"}
     try:
-        with transcript_path.open() as fh:
+        with transcript_path.open(encoding="utf-8") as fh:
             for line in fh:
                 try:
                     entry = json.loads(line)
@@ -62,8 +66,9 @@ def hermetic_check(transcript_path: Path | None) -> CheckResult:
     if sentinel:
         phrase, source = sentinel
         try:
-            blob = transcript_path.read_text(errors="replace")
-            if phrase in blob:
+            blob = transcript_path.read_text(encoding="utf-8", errors="replace")
+            # As it is spelled inside a JSON string.
+            if json.dumps(phrase, ensure_ascii=False)[1:-1] in blob:
                 offenders.append(f"auto-memory phrase from {source}")
         except OSError:
             pass
@@ -132,10 +137,11 @@ def blocked_plugins_in_probe(
 def _pick_memory_sentinel() -> tuple[str, str] | None:
     """Pull a distinctive phrase from the caller's auto-memory, or None.
 
-    Walks `~/.claude/projects/*/memory/*.md` for the most-recently-touched
-    non-MEMORY.md file and returns a representative line from it.
+    Walks `projects/*/memory/*.md` under Claude Code's config directory for
+    the most-recently-touched non-MEMORY.md file and returns a representative
+    line from it.
     """
-    memory_root = Path.home() / ".claude" / "projects"
+    memory_root = config_dir(os.environ) / "projects"
     if not memory_root.is_dir():
         return None
     candidates: list[Path] = []
@@ -152,14 +158,13 @@ def _pick_memory_sentinel() -> tuple[str, str] | None:
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for md in candidates:
         try:
-            for line in md.read_text().splitlines():
+            for line in md.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
                 if not stripped or stripped.startswith(("---", "#", "- ", "*")):
                     continue
                 if len(stripped) < 40:
                     continue
-                plain = re.sub(r"[*_`]", "", stripped)
-                return plain[:80], md.name
+                return stripped[:80], md.name
         except OSError:
             continue
     return None

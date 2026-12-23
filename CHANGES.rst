@@ -5,7 +5,190 @@ Changes
 0.3.1 (unreleased)
 ==================
 
+Some fixes change how runs are graded: an eval that passed because of a bug may
+now fail, and token, context and cost numbers may differ from those of earlier
+runs.
+
 -   Added support for `Pi <https://pi.dev>`__, as the ``pi`` harness.
+
+All harnesses
+-------------
+
+-   Processes an agent leaves in the background are stopped along with it, and
+    an agent stops if ``agent-exam`` itself dies.
+
+-   Agents no longer read the standard input of ``agent-exam``, and all of them
+    get their prompt through their own, so that long prompts and prompts that
+    start with a dash work.
+
+-   A used-up plan ends the run with exit code 3 on Codex CLI and OpenCode too,
+    and rate limits are retried on every harness.
+
+-   A run that is cut short, by Ctrl+C or a used-up plan, reports the attempts
+    it finished. ``runs`` and ``show`` tell how far it got, and ``incomplete``
+    in :file:`run.json` why it stopped. A ``SIGTERM`` now does the same as
+    Ctrl+C, with exit status 143.
+
+-   After Ctrl+C, agents get up to two seconds to stop what they started. A
+    second Ctrl+C stops them at once.
+
+-   An attempt that breaks down is reported as an error, and the others still
+    run. The exit status is then 1, also with ``--without-skill``,
+    ``--no-skills`` and ``--no-mcp``.
+
+-   A session retried because of a rate limit starts in a clean directory.
+
+-   ``--without-skill`` is refused if there is no skill to withhold, and so is
+    any run with a directory in ``skills_dirs`` that does not exist.
+
+-   A run that fails to start no longer leaves a directory behind, which
+    ``latest`` then referred to.
+
+-   Trigger cases for MCP tools no longer share a working directory, and
+    ``PWD`` and ``OLDPWD`` no longer tell agents where ``agent-exam`` was
+    started.
+
+-   Symlinks that an agent makes within its working directory are archived.
+
+Configuration
+-------------
+
+-   These mistakes, which had no effect or caused a traceback, are now reported:
+
+    -   unknown harnesses under ``providers`` and unknown keys in
+        ``[tool.agent-exam]``,
+
+    -   an ``oauth`` key with nothing after it,
+
+    -   a concurrency group of less than 1, and ``-k`` with less than 1,
+
+    -   files named :file:`tasks/*.yml`, :file:`suite.yaml` or
+        :file:`config.yml`, which are not read,
+
+    -   two files that make a task of the same name,
+
+    -   invalid YAML or TOML.
+
+-   ``default_model`` can be an alias from ``model_aliases``.
+
+-   ``known_issue`` works in trigger files, as documented.
+
+-   Booleans in ``setup.env`` reach the agent as ``true`` and ``false``.
+
+-   ``*`` leaves out the tasks that their tags exclude by default also when
+    there is a single suite, and ``*::<task>`` includes them, as naming a task
+    does.
+
+MCP servers
+-----------
+
+-   Access tokens are renewed if they would not last for an attempt.
+
+-   Refreshing a login is safe with several runs at the same time, which could
+    get the login revoked. A file of logins that cannot be read is reported
+    instead of overwritten.
+
+-   ``mcp login`` supports ``${VAR}`` in ``client_id`` and ``scope``, and the
+    check of server commands before a run supports it in ``command``.
+
+Grading and reports
+-------------------
+
+-   ``rescore`` keeps timeouts and errors instead of grading what is left of
+    those attempts, reports attempts it cannot grade as errors, and has the exit
+    codes of ``run``.
+
+-   ``runs``, ``show``, ``history`` and ``diff`` use the newest verdict of each
+    attempt, that is, the rescored one if there is one.
+
+-   ``history <suite>::<task>`` covers all attempts of a task, with medians and
+    ranges. Its change column only compares runs of the same mode, harness and
+    model.
+
+-   ``diff`` warns when the runs differ in harness or model, and lists the
+    attempts that only one of them has.
+
+-   ``latest`` and ``prev`` skip runs that did not get to writing
+    :file:`run.json`.
+
+-   The judge cache takes the whole prompt, the harness and the model into
+    account. Verdicts cached by earlier versions are not reused.
+
+-   A judge that answers nothing is an error, not a failed criterion. Verdicts
+    in bold or italics are understood, and only count at the start of a line.
+
+-   ``judge.include_trajectory`` now takes effect, and ``judge.pass_on`` ignores
+    case.
+
+-   Paths in assertions must be inside the working directory of the attempt:
+    absolute paths and ``..`` are rejected. ``file_contains`` requires a
+    non-empty pattern, and an expected ``1`` no longer matches ``true``.
+
+-   ``doctor`` checks the configured judge, and fails if it does not reply.
+
+-   ``show`` exits with status 2 if the run does not have the given suite.
+
+Claude Code
+-----------
+
+-   Negative trigger cases no longer pass as soon as the agent reads a file.
+
+-   Nested subagents, and those that did not finish, are part of the trajectory.
+
+-   ``no_permission_errors`` recognizes more kinds of denial.
+
+-   ``CLAUDE_CONFIG_DIR`` is supported.
+
+-   Removed a warning about blocked plugins at the start of a run. Runs do not
+    load the plugins of the developer; ``doctor`` still reports them.
+
+Codex CLI
+---------
+
+-   ``prefix_rules`` now take effect. They were ignored, including the
+    ``forbidden`` ones.
+
+-   Calls that were refused or that failed are no longer reported as successful,
+    so ``no_permission_errors`` can fail where it used to pass.
+
+-   Skills are detected when the agent reads them as part of a longer command.
+
+-   Context size is that of the largest model call, not the sum of all of them.
+
+-   Refreshing the login during a run with MCP servers no longer risks logging
+    the developer out.
+
+-   Judges run in a read-only sandbox, without network access or web search.
+
+Copilot CLI
+-----------
+
+-   Positive trigger cases fail if another skill fires first.
+
+-   Timeouts keep what the agent did until then, and errors keep their text.
+
+-   Tools in ``allowed_tools`` are allowed in full.
+
+-   Fixed the count of premium requests.
+
+-   More directories are searched for personal skills that clash with the staged
+    ones.
+
+OpenCode
+--------
+
+-   A run whose session cannot be read is an error, instead of one with an empty
+    trajectory.
+
+-   ``OPENCODE_DB`` is supported. ``OPENCODE_DATA_DIR``, which OpenCode itself
+    does not know, is no longer read.
+
+-   ``extra_args`` are passed on.
+
+-   Skills used by subagents, as well as nested and resumed subagents, are part
+    of the trajectory.
+
+-   MCP servers that do not connect are detected with OpenCode 1.17.
 
 0.3.0 (2026-10-20)
 ==================

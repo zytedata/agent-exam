@@ -1,42 +1,51 @@
 from __future__ import annotations
 
-import contextlib
 import json
-import os
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, field_validator
 
 from ..._models import _StrictModel
 from ...config import McpHttpServer
-from ...errors import FrameworkError, ProviderTimeout, UsageError
+from ...errors import (
+    FrameworkError,
+    RateLimitError,
+    RateLimitExhausted,
+    UsageError,
+)
 from ...mcp import resolve_servers
-from ...ratelimit import with_retries
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..process_utils import terminate_tree, wait_or_terminate
+from ..credentials import link_into
+from ..harness_run import raw_stream_path, run_harness, timeout_error
 from .hermetic_skills import stage_skills_into
 from .paths import codex_home
 from .stream_parser import (
     StreamState,
-    drain_stderr,
     drain_stream,
     stream_error_messages,
     strip_path_alias_warning,
 )
 from .transcripts import build_run_result, find_session_explicit_skill_invocation
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+# A plan or a budget that is used up: another try soon after gets no further.
+_PLAN_EXHAUSTED_RE = re.compile(
+    r"hit your usage limit|hit your spend cap|out of credits"
+    r"|quota exceeded\. check your plan|upgrade to plus",
+    re.IGNORECASE,
+)
+_RATE_LIMITED_RE = re.compile(
+    r"status:? 429|rate limit reached|model is at capacity", re.IGNORECASE
+)
 
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 RuleDecision = Literal["allow", "prompt", "forbidden"]
@@ -118,117 +127,57 @@ class CodexCliProvider(Provider):
         stop_on_first_trigger: bool,
         timeout_seconds: int,
     ) -> RunResult:
-        return with_retries(
-            lambda: self._invoke_once(
-                prompt,
-                model,
-                cwd,
-                provider_options,
-                stop_on_first_trigger,
-                timeout_seconds,
-            )
-        )
-
-    def _invoke_once(
-        self,
-        prompt: str,
-        model: str,
-        cwd: Path,
-        provider_options: dict,
-        stop_on_first_trigger: bool,
-        timeout_seconds: int,
-    ) -> RunResult:
-        provider_options = self._prepare_prefix_rules(cwd, provider_options)
-        cmd = self._build_cmd(prompt, model, cwd, provider_options)
-        env_overrides = provider_options.get("env_overrides")
+        cwd = cwd.resolve()
+        env_overrides = dict(provider_options.get("env_overrides") or {})
         staged_home = provider_options.get("codex_home")
+        prefix_rules = provider_options.get("prefix_rules")
+        if prefix_rules:
+            # Attempts share the home that `stage_mcp_config` made, so the
+            # rules of a task need one of their own.
+            staged_home = _stage_codex_home(
+                cwd.parent,
+                config=_read_config(staged_home) if staged_home else "",
+                rules=_render_prefix_rules(prefix_rules),
+                env=build_child_env(env_overrides),
+            )
+            provider_options = {**provider_options, "codex_home": str(staged_home)}
         if staged_home:
-            # Wins over a task's own `env: {CODEX_HOME: ...}`: that staged
-            # home is where `stage_mcp_config` just wrote the MCP config,
-            # and it's what makes `--ignore-user-config` skippable below.
-            env_overrides = {**(env_overrides or {}), "CODEX_HOME": staged_home}
+            # Wins over a task's own `env: {CODEX_HOME: ...}`: the MCP config
+            # and the rules of the task are in the staged one. The developer's
+            # are not, which makes `--ignore-user-config` skippable below.
+            env_overrides["CODEX_HOME"] = str(staged_home)
         env = build_child_env(env_overrides)
+        cmd = self._build_cmd(model, cwd, provider_options)
 
-        cwd_abs = cwd.resolve()
-        raw_dir = cwd_abs.parent / ".raw_streams" / cwd_abs.name
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        raw_path = raw_dir / f"stream_{uuid.uuid4().hex[:8]}.jsonl"
-        raw_fh = raw_path.open("wb")
-
-        started = time.time()
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            cwd=str(cwd_abs),
-            env=env,
-            start_new_session=True,
-        )
-        watchdog_stop = _start_orphan_watchdog(process)
-
+        raw_path = raw_stream_path(cwd)
         state = StreamState()
         if stop_on_first_trigger:
-            state.skill_detection_enabled = True
-            state.target_tool = provider_options.get("target_tool")
-            state.negative_trigger_mode = bool(provider_options.get("negative_trigger"))
-
-        t_out = threading.Thread(
-            target=drain_stream, args=(process.stdout, state, raw_fh), daemon=True
+            state.watch_for_trigger(provider_options)
+        run = run_harness(
+            cmd,
+            cwd=cwd,
+            env=env,
+            state=state,
+            drain_stdout=partial(drain_stream, state=state, raw_path=raw_path),
+            timeout_seconds=timeout_seconds,
+            prompt=prompt,
+            poll=partial(_poll_session_for_skill, state, env),
         )
-        t_err = threading.Thread(
-            target=drain_stderr, args=(process.stderr, state), daemon=True
+        load = partial(
+            build_run_result,
+            state,
+            wall_time_seconds=run.wall_time,
+            stream_detected_skill=state.detected_skill,
+            stream_detected_tool=state.detected_tool,
+            raw_transcript_path=raw_path,
+            user_prompt=prompt,
+            model=model,
+            interrupted=run.timed_out or run.cut_short,
+            env=env,
         )
-        t_out.start()
-        t_err.start()
-
-        timed_out = False
-        killed_on_skill = False
-        if stop_on_first_trigger:
-            killed_on_skill, timed_out = self._wait_with_skill_kill(
-                process, state, timeout_seconds, env=env
-            )
-        else:
-            timed_out = wait_or_terminate(process, timeout_seconds)
-
-        wall_time = time.time() - started
-        watchdog_stop.set()
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        if t_out.is_alive():
-            # A background grandchild process can inherit codex's stdout
-            # and keep the pipe open past codex's own exit, leaving the
-            # drain thread blocked in a read that will never see EOF.
-            # Close the read end so it unblocks with an error instead of
-            # leaking a thread that writes to raw_fh after we close it.
-            with contextlib.suppress(OSError):
-                process.stdout.close()
-            t_out.join(timeout=2)
-        raw_fh.close()
-
-        if timed_out:
-            partial = None
-            try:
-                partial = build_run_result(
-                    state,
-                    wall_time_seconds=wall_time,
-                    user_prompt=prompt,
-                    raw_transcript_path=raw_path,
-                    model=model,
-                    env=env,
-                )
-            except Exception:
-                partial = None
-            raise ProviderTimeout(
-                f"codex exec timed out after {timeout_seconds}s "
-                f"(thread_id={state.thread_id})",
-                partial_run_result=partial,
-            )
-
-        if process.returncode != 0 and not killed_on_skill:
-            stderr_tail = strip_path_alias_warning(
-                bytes(state.stderr_tail).decode("utf-8", errors="replace")
-            ).strip()
+        if run.timed_out:
+            raise timeout_error("codex exec", timeout_seconds, load)
+        if run.failed:
             # The reason for a fatal exit (auth failure, usage limit, …)
             # arrives as error events on the JSON stream; stderr is
             # typically just noise. Quote the stream errors, and rescue
@@ -236,28 +185,15 @@ class CodexCliProvider(Provider):
             # that tree on abort, which would destroy the only evidence.
             stream_errors = "; ".join(stream_error_messages(state.events)[-3:])
             preserved = _preserve_failed_stream(raw_path)
-            raise FrameworkError(
-                f"codex exec exited with {process.returncode}. "
+            raise _failure_type(stream_errors)(
+                f"codex exec exited with {run.returncode}. "
                 f"stream errors: {stream_errors or '(none)'}\n"
                 f"raw stream preserved at: {preserved}\n"
-                f"stderr tail:\n{stderr_tail[-1024:]}"
+                f"stderr tail:\n{strip_path_alias_warning(state.stderr_text())}"
             )
+        return load()
 
-        return build_run_result(
-            state,
-            wall_time_seconds=wall_time,
-            stream_detected_skill=state.detected_skill,
-            stream_detected_tool=state.detected_tool,
-            raw_transcript_path=raw_path,
-            user_prompt=prompt,
-            model=model,
-            allow_minimal_trigger_result=killed_on_skill,
-            env=env,
-        )
-
-    def _build_cmd(
-        self, prompt: str, model: str, cwd: Path, provider_options: dict
-    ) -> list[str]:
+    def _build_cmd(self, model: str, cwd: Path, provider_options: dict) -> list[str]:
         allowed = provider_options.get("allowed_tools")
         if allowed is not None:
             unsupported = [tool for tool in allowed if tool != "command_execution"]
@@ -266,14 +202,14 @@ class CodexCliProvider(Provider):
                     "codex_cli.allowed_tools only supports 'command_execution' "
                     f"(got {unsupported!r})"
                 )
-        restricted_tools = allowed is not None
+        # Trials always name their sandbox (see `task_options`). What does not
+        # is a judge or a probe, which has nothing to write or to look up.
+        sandbox = provider_options.get("sandbox")
+        restricted_tools = allowed is not None or sandbox is None
         config_overrides = dict(provider_options.get("config_overrides") or {})
         use_permission_profiles = (
             "default_permissions" in config_overrides
             or "permissions" in config_overrides
-        )
-        sandbox = provider_options.get("sandbox") or (
-            "read-only" if restricted_tools else "workspace-write"
         )
         ask_for_approval = provider_options.get("ask_for_approval") or "never"
 
@@ -294,7 +230,7 @@ class CodexCliProvider(Provider):
             # their own write rules, so the sandbox_workspace_write table
             # would be inert anyway.
         else:
-            cmd.extend(["--sandbox", str(sandbox)])
+            cmd.extend(["--sandbox", sandbox or "read-only"])
             if restricted_tools and network_access is None:
                 network_access = False
             if network_access is not None:
@@ -311,30 +247,27 @@ class CodexCliProvider(Provider):
                 )
         if restricted_tools:
             config_overrides.setdefault("web_search", "disabled")
-        if provider_options.get("trust_project_config"):
-            config_overrides = _deep_merge(
-                config_overrides,
-                {"projects": {str(cwd.resolve()): {"trust_level": "trusted"}}},
-            )
-        for key, value in _flatten_config(config_overrides):
+        for key, value in config_overrides.items():
+            # A table goes in whole: codex splits the key of an override on
+            # every dot, quoted or not, so not every key can be spelled there.
             cmd.extend(["-c", f"{key}={_toml_value(value)}"])
 
         cmd.append("exec")
         cmd.extend(["--json", "--color", "never", "--skip-git-repo-check"])
-        # A staged CODEX_HOME (see `stage_mcp_config`) holds only the
-        # config.toml this run wrote, which codex has to load to find its
-        # MCP servers.
+        # A staged CODEX_HOME (see `_stage_codex_home`) holds only the
+        # config.toml and the rules this run wrote, which codex has to load.
         staged_home = provider_options.get("codex_home")
         if provider_options.get("ignore_user_config", True) and not staged_home:
             cmd.append("--ignore-user-config")
-        if provider_options.get("ignore_rules", True):
+        if provider_options.get("ignore_rules", True) and not provider_options.get(
+            "prefix_rules"
+        ):
             cmd.append("--ignore-rules")
         cmd.extend(["-C", str(cwd.resolve())])
         cmd.extend(provider_options.get("extra_args") or [])
-        # `--` stops codex from parsing a prompt that itself starts with
-        # `-` (e.g. "--verbose mode: ...") as a CLI option.
-        cmd.append("--")
-        cmd.append(prompt)
+        # `-` has codex read the prompt from stdin; `--` keeps an `extra_args`
+        # option that takes several values from taking it as one of them.
+        cmd.extend(["--", "-"])
         return cmd
 
     def stage_mcp_config(self, run_tmp_root: Path, cfg, servers=None) -> dict:
@@ -362,7 +295,9 @@ class CodexCliProvider(Provider):
         if not table:
             return {}
         return {
-            "codex_home": str(_stage_codex_home(run_tmp_root, table)),
+            "codex_home": str(
+                _stage_codex_home(run_tmp_root, config=_render_mcp_servers(table))
+            ),
             "mcp_server_names": sorted(table),
         }
 
@@ -377,63 +312,6 @@ class CodexCliProvider(Provider):
                 if problem is not None:
                     problems.append(problem)
         return problems
-
-    def _prepare_prefix_rules(self, cwd: Path, provider_options: dict) -> dict:
-        prefix_rules = provider_options.get("prefix_rules")
-        if not prefix_rules:
-            return provider_options
-
-        rules_dir = cwd.resolve() / ".codex" / "rules"
-        rules_dir.mkdir(parents=True, exist_ok=True)
-        # Write-then-rename: fixtureless trigger tasks share one cwd across
-        # concurrent attempts, so a plain write_text() here could race with
-        # another attempt's read of a half-written task.rules.
-        tmp_path = rules_dir / f".task.rules.{uuid.uuid4().hex[:8]}.tmp"
-        tmp_path.write_text(_render_prefix_rules(prefix_rules), encoding="utf-8")
-        tmp_path.replace(rules_dir / "task.rules")
-
-        prepared = dict(provider_options)
-        prepared["ignore_rules"] = False
-        prepared["trust_project_config"] = True
-        return prepared
-
-    def _wait_with_skill_kill(
-        self,
-        process: subprocess.Popen,
-        state: StreamState,
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-    ) -> tuple[bool, bool]:
-        deadline = time.time() + timeout_seconds
-        next_session_poll = 0.0
-        try:
-            while True:
-                if process.poll() is not None:
-                    return False, False
-                if state.kill_signal.wait(timeout=0.05):
-                    terminate_tree(process, sigterm_timeout=1.0)
-                    return True, False
-                now = time.time()
-                if (
-                    state.thread_id
-                    and state.detected_skill is None
-                    and now >= next_session_poll
-                ):
-                    next_session_poll = now + 0.25
-                    inv = find_session_explicit_skill_invocation(
-                        state.thread_id, env=env
-                    )
-                    if inv is not None:
-                        state.detected_skill = inv
-                        state.kill_signal.set()
-                        terminate_tree(process, sigterm_timeout=1.0)
-                        return True, False
-                if now >= deadline:
-                    terminate_tree(process)
-                    return False, True
-        except BaseException:
-            terminate_tree(process, sigterm_timeout=0)
-            raise
 
     def get_global_skills(self) -> list[str]:
         from ..skill_staging import discover_skills
@@ -532,28 +410,44 @@ class CodexCliProvider(Provider):
         stage_skills_into(run_tmp_root, cfg.skills_dirs, exclude=skills_to_exclude)
 
 
-def _stage_codex_home(run_tmp_root: Path, mcp_servers: dict[str, dict]) -> Path:
-    """Build a ``CODEX_HOME`` holding this run's MCP servers, plus a copy of
-    the developer's :file:`auth.json` — codex resolves credentials from
-    ``CODEX_HOME`` too, and a copy leaves their own file untouched by a token
-    refresh mid-attempt.
+def _stage_codex_home(
+    run_tmp_root: Path,
+    *,
+    config: str = "",
+    rules: str = "",
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Build a ``CODEX_HOME`` holding this *config* and these execpolicy
+    *rules*, plus what signs codex in from the home it has under *env*.
 
     A home of its own is also what leaves nothing of the developer's codex
-    config in reach of the trial, the job ``--ignore-user-config`` does for
-    every other run.
+    config, rules included, in reach of the trial, the job
+    ``--ignore-user-config`` and ``--ignore-rules`` do for every other run.
     """
     home = run_tmp_root / f"codex-home-{uuid.uuid4().hex[:12]}"
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text(config, encoding="utf-8")
+    if rules:
+        (home / "rules").mkdir()
+        (home / "rules" / "task.rules").write_text(rules, encoding="utf-8")
+    # Codex sets the variables in `.env` on startup, whatever its options.
+    for name in ("auth.json", ".env"):
+        source = codex_home(env) / name
+        if source.is_file():
+            link_into(source, home / name)
+    return home
+
+
+def _read_config(home: str) -> str:
+    return (Path(home) / "config.toml").read_text(encoding="utf-8")
+
+
+def _render_mcp_servers(servers: dict[str, dict]) -> str:
     lines = ["[mcp_servers]"]
     lines += [
-        f"{_toml_key(name)} = {_toml_value(server)}"
-        for name, server in mcp_servers.items()
+        f"{_toml_key(name)} = {_toml_value(server)}" for name, server in servers.items()
     ]
-    (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    auth = codex_home() / "auth.json"
-    if auth.is_file():
-        shutil.copy2(auth, home / "auth.json")
-    return home
+    return "\n".join(lines) + "\n"
 
 
 def _render_prefix_rules(rules: list[dict]) -> str:
@@ -561,56 +455,22 @@ def _render_prefix_rules(rules: list[dict]) -> str:
     for rule in rules:
         lines = [
             "prefix_rule(",
-            f"    pattern = {_starlark_value(rule['pattern'])},",
-            f"    decision = {_starlark_value(rule.get('decision', 'allow'))},",
+            f"    pattern = {_quoted(rule['pattern'])},",
+            f"    decision = {_quoted(rule.get('decision', 'allow'))},",
         ]
         justification = rule.get("justification")
         if justification:
-            lines.append(f"    justification = {_starlark_value(justification)},")
+            lines.append(f"    justification = {_quoted(justification)},")
         lines.append(")")
         chunks.append("\n".join(lines))
     return "\n\n".join(chunks) + "\n"
 
 
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    result = dict(base)
-    for key, value in override.items():
-        existing = result.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            result[key] = _deep_merge(existing, value)
-        else:
-            result[key] = value
-    return result
-
-
-def _flatten_config(config: dict[str, Any]) -> list[tuple[str, Any]]:
-    out: list[tuple[str, Any]] = []
-
-    def walk(parts: list[str], value: Any) -> None:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                walk([*parts, str(key)], child)
-            return
-        out.append((_config_key(parts), value))
-
-    for key, value in config.items():
-        if key == "permissions":
-            # Codex 0.133 rejects permission profiles when the table is
-            # decomposed into multiple dotted `-c permissions.<...>`
-            # overrides. The official TOML shape is accepted when passed as
-            # one inline table.
-            out.append(("permissions", value))
-            continue
-        walk([str(key)], value)
-    return out
-
-
-def _config_key(parts: list[str]) -> str:
-    return ".".join(part if part.isidentifier() else _toml_key(part) for part in parts)
-
-
-def _starlark_value(value) -> str:
-    return json.dumps(value)
+def _quoted(value) -> str:
+    """*value* as JSON that is a valid TOML string and a valid Starlark string
+    or list too: neither has the surrogate pairs JSON escapes an emoji to, and
+    TOML allows no bare DEL."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_value(value: Any) -> str:
@@ -619,7 +479,7 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return _quoted(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     if isinstance(value, dict):
@@ -636,34 +496,33 @@ def _toml_value(value: Any) -> str:
     )
 
 
-def _start_orphan_watchdog(
-    process: subprocess.Popen,
-    poll_interval: float = 1.0,
-    getppid: Callable[[], int] = os.getppid,
-) -> threading.Event:
-    """Kill the codex process tree if our own parent process dies.
+def _poll_session_for_skill(state: StreamState, env: dict[str, str]) -> None:
+    """Settle a trigger run on a skill the prompt itself selected, which only
+    the session transcript records.
 
-    Pool workers survive a SIGKILL of the main agent-exam process, so
-    without this an in-flight codex agent keeps running (and e.g. keeps
-    deploying to Scrapy Cloud) with nobody left to score or stop it. A
-    reparent (getppid() changes — to launchd/init or a subreaper) is the
-    portable death signal on macOS, which has no PR_SET_PDEATHSIG.
+    Such a skill settles nothing about a run that waits for a tool."""
+    now = time.monotonic()
+    if (
+        not state.thread_id
+        or state.target_tool
+        or state.detected_skill
+        or now < state.next_session_poll
+    ):
+        return
+    state.next_session_poll = now + 0.25
+    skill = find_session_explicit_skill_invocation(state.thread_id, env=env)
+    if skill is not None:
+        state.detected_skill = skill
+        state.kill_signal.set()
 
-    Returns an Event; set it to stop the watchdog once the process has
-    been waited on (avoids a stray poll racing a reused pid).
-    """
-    initial_ppid = getppid()
-    stop = threading.Event()
 
-    def watch() -> None:
-        while not stop.is_set() and process.poll() is None:
-            if getppid() != initial_ppid:
-                terminate_tree(process, sigterm_timeout=2.0)
-                return
-            stop.wait(poll_interval)
-
-    threading.Thread(target=watch, daemon=True).start()
-    return stop
+def _failure_type(stream_errors: str) -> type[Exception]:
+    """The error that a run codex gave up on with *stream_errors* is."""
+    if _PLAN_EXHAUSTED_RE.search(stream_errors):
+        return RateLimitExhausted
+    if _RATE_LIMITED_RE.search(stream_errors):
+        return RateLimitError
+    return FrameworkError
 
 
 def _preserve_failed_stream(raw_path: Path) -> Path:
@@ -721,4 +580,4 @@ def _codex_http_problem(name: str, server: McpHttpServer) -> str | None:
 
 
 def _toml_key(value: str) -> str:
-    return json.dumps(value)
+    return _quoted(value)

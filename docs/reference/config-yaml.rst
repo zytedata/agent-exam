@@ -12,8 +12,8 @@ Top-level fields
 ================
 
 ``default_harness``
-    The harness used when a run does not pass ``--provider``. Must match a key
-    in ``providers``. Defaults to ``claude_code``.
+    The harness used when a run does not pass ``--provider``. Defaults to
+    ``claude_code``.
 
 ``skills_dirs``
     Directories the skills under evaluation are staged from. See
@@ -56,7 +56,7 @@ workspace. Paths are absolute, or relative to the project root:
 It defaults to :file:`skills/` at the project root when that directory exists,
 so most projects can leave it out. When it resolves to nothing — no
 :file:`skills/` directory, nothing configured, and no pre-run hook supplying it
-— the runner raises an error.
+— the runner raises an error, as it does for a directory that does not exist.
 
 Each :file:`<dir>/<skill-name>/` is copied under the harness's own skill
 discovery path, so the agent loads them without a plugin manifest:
@@ -121,8 +121,8 @@ run would. The value it returns overrides ``skills_dirs`` from
 =============
 
 Each key is a harness identifier. Harnesses that are not selected for a run may
-still be present, but the fields inside each block are strict: an unknown field
-name fails config validation.
+still be present, but an unknown harness, or an unknown field inside of a
+block, fails config validation.
 
 Common fields
 -------------
@@ -154,11 +154,15 @@ Common fields
 ``blocked_plugins``
     Plugin names whose presence in the active Claude Code session would
     invalidate eval results — typically a plugin shipping the same skills you
-    stage from ``skills_dirs``. Claude Code loads user-enabled plugins
-    additively, so the plugin's copy would load alongside the staged one and
-    ``--without-skill`` could not exclude it. The runner warns at run start if
-    a blocked plugin is enabled, and ``doctor`` warns if one appears in the
-    loaded skill listing.
+    stage from ``skills_dirs``. The plugin's copy would load alongside the
+    staged one, and ``--without-skill`` could not exclude it.
+
+    Runs use ``--setting-sources project,local``, so the plugins enabled in
+    your own :file:`~/.claude/settings.json` do not load into them. One can
+    still get in through managed settings, a fixture's
+    :file:`.claude/settings.json` or ``extra_args``. ``doctor`` warns if a
+    blocked plugin appears in the skill listing of its probe session, which
+    shows all of those but a fixture's settings.
 
 ``opencode``
 ------------
@@ -167,6 +171,11 @@ Common fields
     Run OpenCode with ``--pure``, which disables external plugins. Defaults to
     ``true``, and keeps evals hermetic the way ``blocked_plugins`` does from
     the other direction.
+
+Transcripts are read from the database OpenCode keeps its sessions in: the one
+``OPENCODE_DB`` or ``XDG_DATA_HOME`` name in the environment of the run, or
+:file:`~/.local/share/opencode/opencode.db`. A completed run that is not in
+there is an error.
 
 ``codex_cli``
 -------------
@@ -188,11 +197,15 @@ Common fields
 
 Codex runs with fixed headless defaults: ``--ask-for-approval never``,
 ``--ignore-user-config``, ``--ignore-rules``, and the ``workspace-write``
-sandbox. Two things worth knowing:
+sandbox. Three things worth knowing:
 
 - ``--ignore-user-config`` does not remove Codex's user-level skill roots, so
   the provider warns when skills under :file:`$CODEX_HOME/skills` or
   :file:`~/.agents/skills` clash with the staged ones.
+
+- A task with MCP servers or ``prefix_rules`` runs under a ``CODEX_HOME`` of its
+  own. All it shares with yours is the login, :file:`auth.json`, and the
+  variables in :file:`.env`.
 
 - Codex session files are what completed-run transcripts are built from. The
   stdout stream drives real-time trigger detection, but it can omit tool calls
@@ -202,7 +215,7 @@ sandbox. Two things worth knowing:
 ---------------
 
 No harness-specific fields beyond the common ones; the per-task
-``allowed_tools`` is the knob that matters. Three things worth knowing:
+``allowed_tools`` is the knob that matters. Four things worth knowing:
 
 - Model names use dots (``claude-opus-5.5``), not hyphens.
 - ``cost_usd`` is always null, displayed as ``?``, because Copilot CLI does not
@@ -210,6 +223,11 @@ No harness-specific fields beyond the common ones; the per-task
   ``metrics.raw["premium_requests"]`` holds the number of premium LLM requests
   the session consumed.
 - Skills are staged for walk-up discovery, so no plugin manifest is required.
+- Your personal skills load into every run. The runner and ``doctor`` warn when
+  one clashes with a staged skill, looking in :file:`~/.copilot/skills`,
+  :file:`~/.agents/skills`, installed plugins and ``COPILOT_SKILLS_DIRS``. With
+  ``COPILOT_HOME`` set, that directory stands for :file:`~/.copilot`, and
+  :file:`~/.agents/skills` is not used.
 
 ``pi``
 ------
@@ -279,8 +297,8 @@ Two things worth knowing:
 ======================
 
 Named caps for tasks that share a limited external resource, such as a live API
-account. Each value is the maximum number of tasks in that group that may run
-in parallel within a single run:
+account. Each value, 1 or more, is the maximum number of tasks in that group
+that may run in parallel within a single run:
 
 .. code-block:: yaml
 
@@ -376,11 +394,11 @@ it with ``providers:``.
 
 A server whose token comes from OAuth obtains it via ``oauth`` instead of a
 pre-obtained token in ``env``/``headers``. Every attempt starts on an access
-token with most of its life ahead of it, sent as the bearer token of the
-server's ``Authorization`` header. A server that needs it elsewhere, such as
-a stdio server's ``env``, names an ``env_var`` under ``oauth`` instead, and
-its own ``env``/``headers`` reference it with ``${VAR}`` like a token
-obtained any other way. ``scope`` is optional.
+token that lasts for its whole timeout, or on a fresh one if none does, sent as
+the bearer token of the server's ``Authorization`` header. A server that needs
+it elsewhere, such as a stdio server's ``env``, names an ``env_var`` under
+``oauth`` instead, and its own ``env``/``headers`` reference it with ``${VAR}``
+like a token obtained any other way. ``scope`` is optional.
 
 The harness keeps the token it was handed for as long as the attempt lasts,
 so an authorization server issuing short-lived ones puts a ceiling on how
@@ -400,7 +418,8 @@ login in the browser, is logged in to once with ``agent-exam mcp login
         oauth: {}
 
 ``client_id`` names a client registered with the authorization server by hand,
-for one that offers no dynamic registration. Logins are stored per user in
+for one that offers no dynamic registration; it and ``scope`` can refer to
+``${VAR}``. Logins are stored per user in
 :file:`~/.config/agent-exam/mcp-oauth.json`, under ``XDG_CONFIG_HOME`` when it
 is set, keyed by server URL, so a CI job provisions that file.
 

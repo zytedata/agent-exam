@@ -9,19 +9,19 @@ from __future__ import annotations
 import sqlite3
 
 from ...schemas import CheckResult
-from .transcripts import _db_path
+from .transcripts import db_path
 
 _REQUIRED_TABLES = {"session", "message", "part"}
 
 
 def check_db_exists() -> CheckResult:
     """Verify the opencode SQLite DB exists and is readable."""
-    db = _db_path()
+    db = db_path()
     if not db.exists():
         return CheckResult(
             name="opencode DB exists",
             status="FAIL",
-            hint=f"DB not found at {db} — run opencode at least once, or set OPENCODE_DATA_DIR",
+            hint=f"DB not found at {db} — run opencode at least once, or set OPENCODE_DB",
         )
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -37,7 +37,7 @@ def check_db_exists() -> CheckResult:
 
 def check_db_schema() -> CheckResult:
     """Verify the expected tables are present in the opencode DB."""
-    db = _db_path()
+    db = db_path()
     if not db.exists():
         return CheckResult(
             name="opencode DB schema",

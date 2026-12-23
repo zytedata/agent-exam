@@ -29,8 +29,9 @@ These appear at the top of any task file.
     optimization <trigger-dispatch>`.
 
 ``setup.env``
-    Environment-variable overrides for this task. String values set or
-    override; ``null`` removes the variable from the inherited environment.
+    Environment-variable overrides for this task. Values set or override, with
+    booleans as ``true`` and ``false``; ``null`` removes the variable from the
+    inherited environment.
 
 ``concurrency_group``
     Name of a concurrency limiter declared in :file:`evals/config.yaml`. Tasks
@@ -50,8 +51,8 @@ These appear at the top of any task file.
     ``default_task_timeout_seconds``.
 
 ``known_issue``
-    Marks the whole task as an expected failure. See
-    :ref:`assertion-meta-fields`.
+    Marks the whole task as an expected failure, or, in a trigger file, every
+    case of it. See :ref:`assertion-meta-fields`.
 
 ``<harness>``
     A harness-specific block, e.g. ``claude_code:``. See
@@ -63,8 +64,9 @@ Execute-task fields
 ``prompt`` (required)
     The natural-language prompt sent to the agent as the first user turn.
 
-``assertions`` (required)
-    The checks that grade the attempt. Each entry is one of the
+``assertions``
+    The checks that grade the attempt; without any, it passes unless it times
+    out or breaks down. Each entry is one of the
     :ref:`assertion types <assertion-types>`, optionally carrying
     :ref:`meta-fields <assertion-meta-fields>`.
 
@@ -153,7 +155,13 @@ transcript.
 
 ``include_trajectory``
     Whether the judge sees the full (truncated) transcript, or only the final
-    response. Defaults to ``true``.
+    response. Defaults to ``include_trajectory`` under :ref:`judge-config`,
+    which is ``true`` unless set.
+
+``pass_on``
+    Verdicts that pass the assertion: any that starts with one of these,
+    ignoring case. The judge answers ``YES``, ``NO`` or ``UNCLEAR``. Defaults to
+    ``pass_on`` under :ref:`judge-config`, which is ``["YES"]`` unless set.
 
 ``judge_agent``
 ---------------
@@ -179,7 +187,10 @@ structure beyond what a single regex captures.
 
 ``include_trajectory``
     Whether the judge sees the full transcript in addition to the working
-    directory. Defaults to ``true``.
+    directory. Defaults as in ``judge``.
+
+``pass_on``
+    As in ``judge``.
 
 It costs more than ``judge`` — a multi-turn tool loop rather than a one-shot
 call — and its cache hits are scoped per working directory. See
@@ -198,7 +209,7 @@ Checks that a file exists in the attempt's working directory.
         path: dist/notes.md
 
 ``path``
-    Path relative to the attempt's working directory.
+    Path relative to the attempt's working directory, which it cannot leave.
 
 ``file_contains``
 -----------------
@@ -213,7 +224,7 @@ Checks that a file contains a substring, or matches a regular expression.
         regex: true
 
 ``path`` (required)
-    Path relative to the attempt's working directory.
+    Path relative to the attempt's working directory, which it cannot leave.
 
 ``pattern`` (required)
     Substring, or regular expression, to look for.
@@ -559,18 +570,24 @@ cover subagent spawning and waiting.
     copilot_cli:
       allowed_tools:
         - bash
-        - write
+        - view
+        - create
+        - edit
 
 ``allowed_tools``
-    Exact tool names passed to ``--available-tools`` and ``--allow-tool``. Only
-    those tools, plus ``skill`` and ``report_intent``, are visible to the model
-    — anything else is hidden entirely, with no prompt and no hang. When the
-    list is absent the harness passes ``--allow-all-tools``, so headless runs
-    never block on permission prompts.
+    Exact tool names passed to ``--available-tools``. Only those tools, plus
+    ``skill`` and ``report_intent``, are visible to the model — anything else is
+    hidden entirely, with no prompt and no hang. The harness always passes
+    ``--allow-all-tools``, so every visible tool may be used: a headless run has
+    nobody to ask for permission.
 
-Copilot CLI tool names are lowercase plain identifiers (``bash``, ``read``,
-``write``, ``web_search``, …) — no glob patterns and no parenthesised
-sub-commands like Claude Code's ``Bash(curl*)``.
+Copilot CLI tool names are lowercase plain identifiers — no glob patterns and no
+parenthesised sub-commands like Claude Code's ``Bash(curl*)``. See the `tool
+availability values
+<https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#tool-availability-values>`_
+in its documentation. Some models use ``apply_patch`` instead of ``create`` and
+``edit``. ``shell``, ``read`` and ``write`` are kinds of permission rather than
+names of tools, and do not work here.
 
 ``pi``
 ------

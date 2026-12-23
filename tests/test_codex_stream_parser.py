@@ -145,6 +145,77 @@ def test_skill_detection_from_shell_wrapped_read_command():
     assert state.kill_signal.is_set()
 
 
+def _command_item(command: str, **extra) -> str:
+    return _line(
+        "item.completed",
+        item={"id": "item_1", "type": "command_execution", "command": command, **extra},
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pwd && cat .agents/skills/probe-skill/SKILL.md",
+        "ls -la; cat .agents/skills/probe-skill/SKILL.md 2>/dev/null",
+        "/bin/zsh -lc 'pwd && cat .agents/skills/probe-skill/SKILL.md'",
+        "/bin/bash -lc \"sed -n '1,9p' .agents/skills/probe-skill/SKILL.md | head\"",
+        "cd .agents/skills/probe-skill && cat SKILL.md",
+        "(cat .agents/skills/probe-skill/SKILL.md)",
+        "bash --login -c 'cat .agents/skills/probe-skill/SKILL.md'",
+        "if true; then cat .agents/skills/probe-skill/SKILL.md; fi",
+        "LC_ALL=C cat .agents/skills/probe-skill/SKILL.md",
+        "cat < .agents/skills/probe-skill/SKILL.md",
+        "cat <<'EOF'\nhello\nEOF\ncat .agents/skills/probe-skill/SKILL.md",
+    ],
+)
+def test_skill_detection_finds_the_read_in_a_script(command):
+    state = StreamState(skill_detection_enabled=True)
+    _dispatch(_command_item(command), state)
+
+    assert state.detected_skill is not None
+    assert state.detected_skill.skill_name == "probe-skill"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > .agents/skills/probe-skill/SKILL.md",
+        "cat notes.md >> .agents/skills/probe-skill/SKILL.md",
+        "cat > notes.md <<EOF\ncat .agents/skills/probe-skill/SKILL.md\nEOF",
+        "cat .agents/skills/probe-skill/SKILL.md > copy.md",
+        "sed -i '' s/a/b/ .agents/skills/probe-skill/SKILL.md",
+        "cat .agents/skills/*/SKILL.md",
+        'for s in a b; do cat ".agents/skills/$s/SKILL.md"; done',
+        "bash cat .agents/skills/probe-skill/SKILL.md",
+        "bash",
+    ],
+)
+def test_skill_detection_ignores_commands_that_read_no_particular_skill(command):
+    state = StreamState(skill_detection_enabled=True)
+    _dispatch(_command_item(command), state)
+
+    assert state.detected_skill is None
+
+
+@pytest.mark.parametrize(
+    ("command", "decisive"),
+    [
+        ("cat README.md | wc -l", False),
+        ("cd docs && cat a.md && head b.md", False),
+        ("cat README.md && python3 run.py", True),
+        ("cat README.md > copy.md", True),
+        ("cat README.md | sort > copy.md", True),
+    ],
+)
+def test_negative_trigger_settles_on_a_script_that_does_more_than_read(
+    command, decisive
+):
+    state = StreamState(skill_detection_enabled=True, negative_trigger_mode=True)
+    _dispatch(_command_item(command), state)
+
+    assert state.kill_signal.is_set() is decisive
+
+
 @pytest.mark.parametrize(
     ("command", "workdir"),
     [
@@ -347,7 +418,7 @@ def test_build_run_result_requires_codex_session_for_completed_run(
         build_run_result(state, wall_time_seconds=1.0, user_prompt="x")
 
 
-def test_build_run_result_allows_minimal_trigger_kill_result():
+def test_build_run_result_allows_minimal_result_for_an_interrupted_run():
     state = StreamState()
     for line in [
         _line("thread.started", thread_id="missing-thread"),
@@ -378,14 +449,14 @@ def test_build_run_result_allows_minimal_trigger_kill_result():
         state,
         wall_time_seconds=1.5,
         user_prompt="x",
-        allow_minimal_trigger_result=True,
+        interrupted=True,
     )
 
     assert len(result.trajectory) == 2
     assert result.trajectory[1].content == []
     assert result.trajectory[1].skill_invocations[0].skill_name == "probe-skill"
     assert result.metrics.n_tool_calls == 0
-    assert result.metrics.raw["minimal_trigger_result"] is True
+    assert result.metrics.raw["minimal_result"] is True
 
 
 def test_build_run_result_attaches_codex_subagent_session(monkeypatch, tmp_path):
@@ -567,13 +638,10 @@ def test_build_run_result_fails_on_missing_codex_subagent_session(
         build_run_result(state, wall_time_seconds=1.0, user_prompt="x")
 
 
-def test_build_run_result_allows_minimal_result_on_missing_codex_subagent_session(
+def test_build_run_result_keeps_the_session_of_an_interrupted_run_without_its_subagent(
     monkeypatch, tmp_path
 ):
-    """A killed-on-skill trigger run can leave a spawned subagent's session
-    unflushed. allow_minimal_trigger_result must fall back to the minimal
-    stream-derived result instead of propagating the subagent's
-    FrameworkError — the trigger was already detected via the stream."""
+    """A kill can come before a spawned subagent's session is written."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     _write_codex_session(
         tmp_path,
@@ -613,9 +681,13 @@ def test_build_run_result_allows_minimal_result_on_missing_codex_subagent_sessio
         state,
         wall_time_seconds=1.0,
         user_prompt="x",
-        allow_minimal_trigger_result=True,
+        interrupted=True,
     )
-    assert result.metrics.raw["minimal_trigger_result"] is True
+
+    spawn = result.trajectory[1].content[0]
+    assert isinstance(spawn, ToolCallBlock)
+    assert spawn.name == "spawn_agent"
+    assert spawn.subagent is None
 
 
 def test_build_run_result_detects_skill_from_codex_session_when_stream_omits_it(
@@ -1397,8 +1469,8 @@ def test_failing_command_with_nested_success_text_is_not_masked(monkeypatch, tmp
 
 
 def _single_tool_call(monkeypatch, tmp_path, *items):
-    """Write a session whose assistant turn contains the given response_item
-    payloads, run the parser, and return that turn's content blocks."""
+    """Write a session whose assistant turn contains the given payloads, run
+    the parser, and return that turn's content blocks."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     events = [
         {
@@ -1408,9 +1480,10 @@ def _single_tool_call(monkeypatch, tmp_path, *items):
         }
     ]
     for i, payload in enumerate(items):
+        is_event = payload["type"] in ("mcp_tool_call_end", "token_count")
         events.append(
             {
-                "type": "response_item",
+                "type": "event_msg" if is_event else "response_item",
                 "timestamp": f"2026-06-15T00:00:0{2 + i}.000Z",
                 "payload": payload,
             }
@@ -1420,6 +1493,289 @@ def _single_tool_call(monkeypatch, tmp_path, *items):
     _dispatch(_line("thread.started", thread_id="parent-thread"), state)
     result = build_run_result(state, wall_time_seconds=1.0, user_prompt="go")
     return result.trajectory[1].content, result.metrics
+
+
+@pytest.mark.parametrize("name", ["exec_command", "shell_command", "shell"])
+@pytest.mark.parametrize(
+    ("output", "status"),
+    [
+        ("Wall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nx", "ok"),
+        ("Wall time: 0.1 seconds\nProcess exited with code -1\nOutput:\nx", "error"),
+        ("Exit code: 0\nWall time: 1 seconds\nOutput:\nexit code: 1", "ok"),
+        ("Exit code: 1\nWall time: 1 seconds\nOutput:\nexit code: 0", "error"),
+        (
+            "Exit code: 1\nWall time: 1 seconds\nOutput:\ntouch: x: Permission denied",
+            "permission_denied",
+        ),
+        ('{"output": "x", "metadata": {"exit_code": 0}}', "ok"),
+        ('{"output": "x", "metadata": {"exit_code": 2}}', "error"),
+        (
+            (
+                "Wall time: 1 seconds\nProcess running with session ID 7\nOutput:\n"
+                "log: permission denied"
+            ),
+            "ok",
+        ),
+        (
+            (
+                "exec_command failed for `rm x`: CreateProcess { message: "
+                '"Rejected(\\"`rm x` rejected: policy forbids commands starting with `rm`'
+                '\\")" }'
+            ),
+            "permission_denied",
+        ),
+        (
+            "`rm x` rejected: blocked by policy",
+            "permission_denied",
+        ),
+        ('exec_command failed for `x`: CreateProcess { message: "boom" }', "error"),
+        ("failed to parse function arguments: missing field `cmd`", "rejected"),
+        ("Wall time: 3 seconds\naborted by user", "aborted"),
+    ],
+)
+def test_status_of_a_shell_call(monkeypatch, tmp_path, name, output, status):
+    content, _ = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": name,
+            "arguments": json.dumps({"command": ["ls", "a b"]}),
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": output},
+    )
+
+    assert content[0].name == "command_execution"
+    assert content[0].input == {"command": "ls 'a b'"}
+    assert content[0].status == status
+
+
+@pytest.mark.parametrize(
+    ("name", "output", "status"),
+    [
+        (
+            "apply_patch",
+            (
+                "patch rejected: writing outside of the project; rejected by user "
+                "approval settings"
+            ),
+            "permission_denied",
+        ),
+        (
+            "apply_patch",
+            "apply_patch verification failed: Failed to find expected lines",
+            "rejected",
+        ),
+        ("apply_patch", "Exit code: 0\nWall time: 0 seconds\nOutput:\nDone", "ok"),
+        ("write_stdin", "write_stdin failed: Unknown process id 9", "error"),
+        (
+            "write_stdin",
+            "Wall time: 1 seconds\nProcess exited with code 2\nOutput:\n",
+            "error",
+        ),
+        ("my_custom_tool", "the docs say `x` rejected: twice", "ok"),
+        ("my_custom_tool", "unsupported call: my_custom_tool", "rejected"),
+        ("my_custom_tool", "Exit code: 1\nOutput:\n", "ok"),
+    ],
+)
+def test_status_of_another_tools_call(monkeypatch, tmp_path, name, output, status):
+    content, _ = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {"type": "custom_tool_call", "call_id": "c1", "name": name, "input": "x"},
+        {"type": "custom_tool_call_output", "call_id": "c1", "output": output},
+    )
+
+    assert content[0].name == name
+    assert content[0].status == status
+
+
+@pytest.mark.parametrize(
+    ("result", "status"),
+    [
+        ({"Ok": {"content": [], "isError": False}}, "ok"),
+        ({"Ok": {"content": [], "isError": True}}, "error"),
+        ({"Err": "tool call error: connection closed"}, "error"),
+        ({"Err": "user rejected MCP tool call"}, "permission_denied"),
+        (None, "ok"),
+    ],
+)
+@pytest.mark.parametrize("event_first", [True, False])
+def test_status_of_an_mcp_call(monkeypatch, tmp_path, result, status, event_first):
+    """What the model is given looks the same either way, so only the event
+    tells a failed call."""
+    end = {"type": "mcp_tool_call_end", "call_id": "c1", "result": result}
+    output = {
+        "type": "function_call_output",
+        "call_id": "c1",
+        "output": "Wall time: 0.1 seconds\nOutput:\nno such file",
+    }
+    content, _ = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {
+            "type": "function_call",
+            "call_id": "c1",
+            "namespace": "mcp__files",
+            "name": "read",
+            "arguments": "{}",
+        },
+        *([end, output] if event_first else [output, end]),
+    )
+
+    assert [block.status for block in content] == [status]
+
+
+def test_tool_search_call_has_a_name_and_a_result(monkeypatch, tmp_path):
+    content, _ = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {
+            "type": "tool_search_call",
+            "call_id": "ts_1",
+            "arguments": {"query": "files"},
+        },
+        {"type": "tool_search_output", "call_id": "ts_1", "tools": [{"name": "read"}]},
+    )
+
+    assert content[0].name == "tool_search"
+    assert content[0].input == {"query": "files"}
+    assert content[0].result == '[{"name": "read"}]'
+
+
+def _token_count(total: int, last: int) -> dict:
+    return {
+        "type": "token_count",
+        "info": {
+            "total_token_usage": {"input_tokens": total, "output_tokens": 0},
+            "last_token_usage": {"input_tokens": last - 10, "output_tokens": 10},
+        },
+    }
+
+
+def test_context_is_that_of_a_model_call_not_of_all_of_them(monkeypatch, tmp_path):
+    _, metrics = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+        _token_count(total=50_000, last=50_000),
+        _token_count(total=110_000, last=60_000),
+        _token_count(total=130_000, last=20_000),
+        # Reports the rate limits only.
+        {"type": "token_count", "info": None},
+    )
+
+    assert metrics.peak_context == 60_000
+    assert metrics.tokens.input == 130_000
+
+
+def test_session_is_read_as_far_as_it_was_written(monkeypatch, tmp_path):
+    """Unicode has line separators that JSON does not escape, and a killed run
+    can leave its last line cut off in the middle of a character."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path = _write_codex_session(tmp_path, "parent-thread", [])
+    message = {
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "one\u2028two\x85three"}],
+        },
+    }
+    path.write_bytes(
+        json.dumps(message, ensure_ascii=False).encode()
+        + b"\n[]\n"
+        + '{"type": "response_item", "payload": "\N{EURO SIGN}'.encode()[:-1]
+    )
+    state = StreamState()
+    _dispatch(_line("thread.started", thread_id="parent-thread"), state)
+
+    result = build_run_result(state, wall_time_seconds=1.0, user_prompt="go")
+
+    assert [block.text for block in result.trajectory[-1].content] == [
+        "one\u2028two\x85three"
+    ]
+    assert find_session_explicit_skill_invocation("parent-thread") is None
+
+
+def test_session_that_cannot_be_read_counts_as_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path = _write_codex_session(tmp_path, "parent-thread", [])
+    path.unlink()
+    path.mkdir()
+    state = StreamState(thread_id="parent-thread")
+
+    with pytest.raises(FrameworkError, match="persisted session transcript"):
+        build_run_result(state, wall_time_seconds=1.0, user_prompt="go")
+
+
+def test_result_without_a_call_is_kept(monkeypatch, tmp_path):
+    content, _ = _single_tool_call(
+        monkeypatch,
+        tmp_path,
+        {"type": "function_call_output", "call_id": "c1", "output": "done"},
+    )
+
+    assert content[0].name == "tool_result"
+    assert content[0].result == "done"
+
+
+def test_skill_read_again_is_recorded_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    command = "cat skills/one/SKILL.md"
+    calls = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": command}),
+            },
+        }
+        for call_id in ("c1", "c1")
+    ]
+    _write_codex_session(tmp_path, "parent-thread", calls)
+    state = StreamState()
+    _dispatch(_line("thread.started", thread_id="parent-thread"), state)
+    for _ in range(2):
+        _dispatch(_command_item(command), state)
+
+    result = build_run_result(state, wall_time_seconds=1.0, user_prompt="go")
+
+    (invocation,) = result.trajectory[-1].skill_invocations
+    assert invocation.skill_name == "one"
+
+
+def test_session_records_every_skill_a_command_reads(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    _write_codex_session(
+        tmp_path,
+        "parent-thread",
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "exec_command",
+                    "arguments": json.dumps(
+                        {"cmd": "cat skills/one/SKILL.md && cat skills/two/SKILL.md"}
+                    ),
+                },
+            }
+        ],
+    )
+    state = StreamState()
+    _dispatch(_line("thread.started", thread_id="parent-thread"), state)
+
+    result = build_run_result(state, wall_time_seconds=1.0, user_prompt="go")
+
+    assert [inv.skill_name for inv in result.trajectory[-1].skill_invocations] == [
+        "one",
+        "two",
+    ]
 
 
 def test_web_search_call_becomes_tool_call(monkeypatch, tmp_path):
@@ -1479,7 +1835,7 @@ def test_local_shell_call_normalizes_to_command_execution(monkeypatch, tmp_path)
     assert isinstance(tool, ToolCallBlock)
     assert tool.name == "command_execution"
     assert tool.tool_use_id == "ls_1"
-    assert tool.input == {"command": "bash -lc ls -la"}
+    assert tool.input == {"command": "bash -lc 'ls -la'"}
     assert tool.status == "ok"
     assert metrics.n_tool_calls == 1
 

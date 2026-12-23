@@ -5,8 +5,6 @@ import json
 import threading
 from typing import TYPE_CHECKING
 
-from ..schemas import TextBlock, Turn
-
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -17,21 +15,6 @@ def _sha16(*parts: str) -> str:
         h.update(p.encode("utf-8"))
         h.update(b"\x00")
     return h.hexdigest()[:16]
-
-
-def agent_output_hash(trajectory: list[Turn]) -> str:
-    """Stable 16-hex-char hash of the last assistant turn's text content.
-
-    Defined independently from the cache key so rescore (step 7) can reuse
-    the same hash without re-importing the whole cache module.
-    """
-    for turn in reversed(trajectory):
-        if turn.role != "assistant":
-            continue
-        parts = [b.text for b in turn.content if isinstance(b, TextBlock)]
-        text = "\n".join(p for p in parts if p is not None)
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    return hashlib.sha256(b"").hexdigest()[:16]
 
 
 def cwd_hash(cwd: Path) -> str:
@@ -67,29 +50,14 @@ def tools_signature(tools: tuple[str, ...] | list[str]) -> str:
     return hashlib.sha256(",".join(sorted(tools)).encode("utf-8")).hexdigest()[:8]
 
 
-def key_for(criterion: str, output_hash: str, judge_model: str) -> str:
-    """Cache key. Changing criterion text, output, or judge model all invalidate."""
-    return _sha16(criterion, output_hash, judge_model)
+def key_for(prompt: str, provider: str, model: str, *environment: str) -> str:
+    """Cache key of a judge call: everything its verdict depends on.
 
-
-def key_for_judge_agent(
-    criterion: str,
-    output_hash: str,
-    cwd_hash_: str,
-    tools_sig: str,
-    judge_model: str,
-) -> str:
-    """Cache key for the agentic judge.
-
-    Distinct from :func:`key_for` because the agentic judge's verdict
-    depends on the cwd it can read (``cwd_hash_``) and the toolset it
-    can call (``tools_sig``) in addition to the inputs the plain judge
-    considers. An ``assertion_type`` prefix namespaces the key so
-    ``judge``-cache entries cannot collide.
+    *prompt* is the prompt as sent, which holds the criterion and all the judge
+    is told of the attempt. *environment* is what an agentic judge can see
+    besides, the content of its working directory and its tools.
     """
-    return _sha16(
-        "judge_agent", criterion, output_hash, cwd_hash_, tools_sig, judge_model
-    )
+    return _sha16(prompt, provider, model, *environment)
 
 
 class JudgeCache:

@@ -1,36 +1,41 @@
 from __future__ import annotations
 
+from ..errors import UsageError
 from .base import Provider
+from .claude_code.provider import ClaudeCodeProvider
+from .codex_cli.provider import CodexCliProvider
+from .copilot_cli.provider import CopilotCliProvider
 from .dummy import DummyProvider
+from .opencode.provider import OpenCodeProvider
+from .pi.provider import PiProvider
+
+PROVIDERS: dict[str, type[Provider]] = {
+    cls.name: cls
+    for cls in (
+        ClaudeCodeProvider,
+        CodexCliProvider,
+        CopilotCliProvider,
+        OpenCodeProvider,
+        PiProvider,
+        DummyProvider,
+    )
+}
+"""Every harness by name. Adding one here is all it takes to register it: the
+section of its name in task files comes from its `Provider.task_config_model`.
+"""
 
 
 def get_provider(name: str) -> Provider:
-    if name == "dummy":
-        return DummyProvider()
-    if name == "claude_code":
-        from .claude_code.provider import ClaudeCodeProvider
-
-        return ClaudeCodeProvider()
-    if name == "codex_cli":
-        from .codex_cli.provider import CodexCliProvider
-
-        return CodexCliProvider()
-    if name == "opencode":
-        from .opencode.provider import OpenCodeProvider
-
-        return OpenCodeProvider()
-    if name == "copilot_cli":
-        from .copilot_cli.provider import CopilotCliProvider
-
-        return CopilotCliProvider()
-    if name == "pi":
-        from .pi.provider import PiProvider
-
-        return PiProvider()
-    raise ValueError(f"unknown provider {name!r}")
+    try:
+        return PROVIDERS[name]()
+    except KeyError:
+        raise UsageError(
+            f"unknown harness {name!r}; available: {', '.join(sorted(PROVIDERS))}"
+        ) from None
 
 
 __all__ = [
+    "PROVIDERS",
     "ClaudeCodeProvider",
     "CodexCliProvider",
     "CopilotCliProvider",

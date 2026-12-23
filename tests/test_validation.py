@@ -11,7 +11,7 @@ from conftest import git_init
 
 from agent_exam.config import load_config
 from agent_exam.errors import UsageError
-from agent_exam.tasks import load_suite_config, load_task
+from agent_exam.tasks import load_suite, load_suite_config, load_task
 from agent_exam.validation import validate_suite
 
 if TYPE_CHECKING:
@@ -31,6 +31,10 @@ def _project(tmp_path: Path) -> Path:
 
 def _task(root: Path, name: str, body: str) -> None:
     (root / "evals" / "suites" / "skill-a" / "tasks" / name).write_text(dedent(body))
+
+
+def _failed(check) -> bool:
+    return check.status == "FAIL"
 
 
 # --- load-time assertion-type validation -----------------------------------
@@ -219,6 +223,13 @@ def test_timeout_seconds_accepts_float(tmp_path):
     assert task.timeout_seconds == 60.5
 
 
+def test_env_values_reach_the_agent_as_written(tmp_path):
+    p = tmp_path / "t.yaml"
+    p.write_text("prompt: x\nsetup: {env: {A: true, B: False, C: 3, D: null, E: x}}\n")
+    [task] = load_task(p, "s")
+    assert task.env == {"A": "true", "B": "false", "C": "3", "D": None, "E": "x"}
+
+
 def test_concurrency_group_must_be_string(tmp_path):
     p = tmp_path / "t.yaml"
     p.write_text("kind: execute\nprompt: x\nassertions: []\nconcurrency_group: [a]\n")
@@ -272,6 +283,39 @@ def test_validate_catches_parse_error(tmp_path):
     _task(root, "bad.yaml", "kind: execute\nprompt: x\nassertions:\n  - judege: typo\n")
     results = validate_suite(load_config(root), "skill-a")
     assert any(r.status == "FAIL" for r in results)
+
+
+def test_broken_yaml_is_a_usage_error(tmp_path):
+    root = _project(tmp_path)
+    _task(root, "t.yaml", "prompt: 'x\nassertions: [\n")
+    evals = root / "evals"
+    with pytest.raises(UsageError, match=r"t\.yaml: not valid YAML"):
+        load_suite(evals, "skill-a")
+    fails = [c for c in validate_suite(load_config(root), "skill-a") if _failed(c)]
+    assert any("not valid YAML" in c.hint for c in fails)
+
+    (evals / "config.yaml").write_text("judge: [\n")
+    with pytest.raises(UsageError, match=r"config\.yaml: not valid YAML"):
+        load_config(root)
+    (evals / "config.yaml").write_text("- a list\n")
+    with pytest.raises(UsageError, match="config must be a YAML mapping"):
+        load_config(root)
+    (evals / "config.yaml").rename(evals / "config.yml")
+    with pytest.raises(UsageError, match=r"config\.yml: rename it to config\.yaml"):
+        load_config(root)
+
+
+@pytest.mark.parametrize(
+    ("misnamed", "name"),
+    [("tasks/t.yml", r"t\.yaml"), ("suite.yaml", r"suite\.yml")],
+)
+def test_a_file_that_would_be_ignored_is_an_error(tmp_path, misnamed, name):
+    root = _project(tmp_path)
+    suite = root / "evals" / "suites" / "skill-a"
+    _task(root, "other.yaml", "prompt: x\n")
+    (suite / misnamed).write_text("{}\n")
+    with pytest.raises(UsageError, match=f"{misnamed}: rename it to {name}"):
+        load_suite(root / "evals", "skill-a")
 
 
 def test_validate_catches_bad_assertion_config(tmp_path):
@@ -672,9 +716,7 @@ def test_validate_catches_bad_suite_yml(tmp_path):
         "evaluated_skils: [skill-a]\n"  # typo
     )
     results = validate_suite(load_config(root), "skill-a")
-    suite_yml = [r for r in results if "suite.yml" in r.name]
-    assert suite_yml
-    assert suite_yml[0].status == "FAIL"
+    assert [(r.name, r.status) for r in results] == [("skill-a: suite.yml", "FAIL")]
 
 
 # --- skills_dirs default ----------------------------------------------------
@@ -720,3 +762,42 @@ def test_default_does_not_lock_out_the_pre_run_hook(tmp_path, monkeypatch):
     monkeypatch.chdir(root)
 
     assert load_config()._skills_dirs_locked is False
+
+
+# --- config files ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ("concurrency_groups: {api: 0}", "greater than or equal to 1"),
+        (
+            "providers: {claude-code: {default_model: haiku}}",
+            r"providers: unknown harness.*'claude-code'.*claude_code",
+        ),
+        (
+            "mcp_servers: {s: {url: http://localhost/mcp, oauth: }}",
+            r"oauth: is empty; write `oauth: \{\}`",
+        ),
+    ],
+)
+def test_config_that_would_not_do_what_it_says_is_rejected(tmp_path, config, message):
+    root = _project(tmp_path)
+    (root / "evals" / "config.yaml").write_text(config)
+    with pytest.raises(UsageError, match=message):
+        load_config(root)
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "message"),
+    [
+        ("[tool.agent-exam", "pyproject.toml: not valid TOML"),
+        ("[tool.agent-exam]\npre-run-hook = 'a:b'\n", r"unknown key.*pre-run-hook"),
+        ("[tool.agent-exam]\nevals_dir = 3\n", "evals_dir"),
+    ],
+)
+def test_a_broken_pyproject_section_is_rejected(tmp_path, pyproject, message):
+    root = _project(tmp_path)
+    (root / "pyproject.toml").write_text(pyproject)
+    with pytest.raises(UsageError, match=message):
+        load_config(root)

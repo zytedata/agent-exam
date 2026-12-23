@@ -33,9 +33,10 @@ providers:
     # acceptEdits, dontAsk, default, plan.
     permission_mode: auto
     # Plugins that ship skills with the same names as the ones staged from
-    # `skills_dirs`. Claude Code loads user-enabled plugins additively, so a
-    # plugin copy would load alongside the staged copy and `--without-skill`
-    # could not exclude it. Listing it here turns that into a loud warning.
+    # `skills_dirs`. The plugins you have enabled for yourself stay out of the
+    # runs, but one can still load in some other way, such as managed settings,
+    # and `--without-skill` could not exclude its copy of a skill. `doctor`
+    # warns if one listed here does.
     blocked_plugins:
       - my-skills-plugin
 

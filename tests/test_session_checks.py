@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+from agent_exam.providers.claude_code.provider import ClaudeCodeProvider
 from agent_exam.providers.claude_code.session_checks import (
     skill_descriptions_in_session,
 )
@@ -59,3 +61,27 @@ def test_skipped_without_a_listing(tmp_path):
         == "WARN"
     )
     assert skill_descriptions_in_session(None, ["alpha"]).status == "WARN"
+    transcript = tmp_path / "other.jsonl"
+    transcript.write_text('{"type": "user"}\n')
+    assert skill_descriptions_in_session(transcript, ["alpha"]).status == "WARN"
+
+
+def test_skills_the_run_left_out_are_not_missed(tmp_path):
+    for name in ("alpha", "beta"):
+        (tmp_path / "skills" / name).mkdir(parents=True)
+        (tmp_path / "skills" / name / "SKILL.md").write_text("# skill")
+    cfg = SimpleNamespace(skills_dirs=[tmp_path / "skills"])
+    run_result = SimpleNamespace(
+        raw_transcript_path=_transcript(tmp_path, "- alpha: Does alpha.")
+    )
+
+    def status(**kwargs) -> str:
+        (result,) = ClaudeCodeProvider().session_checks(run_result, cfg, **kwargs)
+        return result.status
+
+    assert status() == "WARN"
+    assert status(skills_excluded=frozenset({"beta"})) == "OK"
+
+
+def test_nothing_to_check_without_a_config():
+    assert ClaudeCodeProvider().session_checks(SimpleNamespace()) == []

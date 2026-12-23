@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
@@ -7,7 +8,6 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,23 +16,40 @@ import click
 from . import run_modes
 from ._validate import reject_unknown_keys
 from .artifacts import RunPaths
+from .clock import report_timestamp, utc_now_iso
 from .errors import RateLimitExhausted, UsageError
 from .hooks import call_pre_run_hook
 from .ids import new_run_id
 from .judge import JudgeCache, build_judge_call
 from .mcp import preflight as mcp_preflight
-from .pool import AttemptOutcome, PoolPlan, forget_mcp_staging, run_plan
+from .pool import (
+    AttemptOutcome,
+    PoolPlan,
+    forget_mcp_staging,
+    run_plan,
+    shares_cwd,
+)
 from .providers import get_provider
 from .providers.skill_staging import discover_skills
-from .report import AttemptReport, report_to_dict, score_attempt
+from .report import AttemptReport, exit_code, report_to_dict, score_attempt
 from .scoring_context import ScoringContext
 from .serde import write_json
-from .tasks import Task, expand_specs, load_specs, load_suite_config, select_by_tags
+from .tasks import (
+    SuiteConfig,
+    Task,
+    expand_specs,
+    load_specs,
+    load_suite_config,
+    select_by_tags,
+)
 from .validation import validate_suite
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .config import Config
     from .providers.base import Provider
+    from .schemas import CheckResult
 
 
 @dataclass
@@ -82,35 +99,19 @@ class RunRequest:
         return self.without_skill or self.no_skills
 
     @property
-    def reality_check(self) -> bool:
-        """True when the run withholds something the suite is meant to have,
-        so its verdicts describe a counterfactual rather than a regression."""
-        return self.skills_withheld or self.no_mcp
+    def drops_triggers(self) -> bool:
+        """True when trigger tasks are left out, either because the user asked
+        (--no-triggers) or because with the skills withheld there is nothing
+        for a trigger case to fire."""
+        return self.no_triggers or self.skills_withheld
 
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _report_timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
-
-
-def _format_run_json(
-    run_id: str,
-    run_mode: str,
-    started: str,
-    finished: str,
-    config: dict,
-) -> dict:
-    return {
-        "schema_version": 1,
-        "run_id": run_id,
-        "run_mode": run_mode,
-        "started_at": started,
-        "finished_at": finished,
-        "config": config,
-    }
+    @property
+    def run_mode(self) -> str:
+        if self.no_skills:
+            return run_modes.NO_SKILLS
+        if self.without_skill:
+            return run_modes.WITHOUT_SKILL
+        return run_modes.NO_MCP if self.no_mcp else run_modes.NORMAL
 
 
 _HEARTBEAT_INTERVAL = 15.0
@@ -254,150 +255,116 @@ class _Heartbeat:
         )
 
 
-def _provider_for(req: RunRequest) -> Provider:
-    return get_provider(req.provider)
+def _specs_str(specs: list[tuple[str, str | None]]) -> str:
+    return ", ".join(f"{s}::{t}" if t else s for s, t in specs)
 
 
-def _build_scoring_context(
-    cfg: Config,
-    req: RunRequest,
-    provider: Provider,
-    paths: RunPaths,
-    skills_excluded: frozenset[str] = frozenset(),
-) -> ScoringContext:
-    """Assemble the judge-call + judge-cache once per run."""
-    judge_call = build_judge_call(cfg, provider)
-    judge_cache = JudgeCache(paths.judge_cache)
-    return ScoringContext(
-        provider=provider,
-        judge_call=judge_call,
-        judge_cache=judge_cache,
-        judge_pass_on=list(cfg.judge.pass_on),
-        skills_excluded=skills_excluded,
-    )
+@dataclass
+class _Selection:
+    """What the specs and the flags of a run come down to."""
+
+    tasks: list[Task]
+    # The requested specs with every wildcard replaced by the suites it matches.
+    specs: list[tuple[str, str | None]]
+    suites: dict[str, SuiteConfig]
+    tags_excluded: dict[str, int]
 
 
-def _resolve_model(cfg: Config, req: RunRequest) -> str:
-    provider_cfg = (
-        cfg.provider(req.provider) if req.provider != "dummy" else cfg.provider("dummy")
-    )
-    if req.model:
-        return provider_cfg.resolve_model(req.model)
-    if provider_cfg.default_model:
-        return provider_cfg.default_model
-    return ""
-
-
-def run(cfg: Config, req: RunRequest) -> int:
+def _select_tasks(cfg: Config, req: RunRequest) -> _Selection:
     concrete = expand_specs(cfg.evals_dir, req.specs)
     tasks = load_specs(cfg.evals_dir, concrete)
     if not tasks:
-        specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
-        raise UsageError(f"no tasks matched: {specs_str}")
-
-    suite_config_map = {s: load_suite_config(cfg.evals_dir, s) for s, _ in concrete}
+        raise UsageError(f"no tasks matched: {_specs_str(req.specs)}")
+    suites = {s: load_suite_config(cfg.evals_dir, s) for s, _ in concrete}
 
     for names, label in ((req.tags, "--tag"), (req.exclude_tags, "--exclude-tag")):
         reject_unknown_keys(names, cfg.tags, label=label, noun="tag")
     tasks, tags_excluded = select_by_tags(
         tasks,
-        concrete,
+        req.specs,
         default_excluded=[n for n, t in cfg.tags.items() if t.exclude_by_default],
-        suite_tags={s: sc.tags for s, sc in suite_config_map.items()},
+        suite_tags={s: sc.tags for s, sc in suites.items()},
         include=req.tags,
         exclude=req.exclude_tags,
         all_tags=req.all_tags,
     )
     if not tasks:
-        specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
         raise UsageError(
-            f"every task in {specs_str} is excluded by tag "
+            f"every task in {_specs_str(req.specs)} is excluded by tag "
             f"({_tags_excluded_str(tags_excluded)}); pass --tag <tag> or "
             f"--all-tags to include them"
         )
 
-    # Drop trigger tasks, either because the user asked (--no-triggers) or
-    # because a reality-check mode implies it: with the skills withheld there
-    # is nothing for a trigger case to fire.
-    effective_k = req.k
-    drop_triggers = req.no_triggers or req.skills_withheld
-    if drop_triggers:
+    if req.drops_triggers:
         tasks = [t for t in tasks if t.kind != "trigger"]
         if not tasks:
-            specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
             reason = (
                 "to reality-check"
                 if req.skills_withheld
                 else "left after --no-triggers"
             )
-            raise UsageError(f"no kind: execute tasks found in {specs_str!r} {reason}")
+            raise UsageError(
+                f"no kind: execute tasks found in {_specs_str(req.specs)!r} {reason}"
+            )
+    return _Selection(tasks, concrete, suites, tags_excluded)
 
-    # The reality-check modes also withhold skills from the bundle we hand to
-    # the harness — the suite's configured skills for `--without-skill`, every
-    # discovered skill for `--no-skills` (resolved below, once skills_dirs is
-    # final). Exits 0 regardless of assertion verdicts — the verdicts are
-    # informational, not regression.
-    if req.without_skill:
-        exclude: set[str] = set()
-        for suite, _ in concrete:
-            sc = suite_config_map[suite]
-            exclude.update(sc.evaluated_skills or [suite])
-        skills_to_exclude = frozenset(exclude)
-    else:
-        skills_to_exclude = frozenset()
 
-    # Fail fast on structural problems (unknown assertion types, missing
-    # fixtures) before spending tokens. Parse errors already surfaced
-    # from load_specs above; this adds the fixture check and is the same
-    # call doctor makes.
-    validation_fails = [
+def _validate_suites(
+    cfg: Config, req: RunRequest, specs: list[tuple[str, str | None]]
+) -> None:
+    """Fail fast on structural problems (unknown assertion types, missing
+    fixtures) before spending tokens. Parse errors already surfaced as the
+    tasks were loaded; this adds the fixture check and is the same call doctor
+    makes."""
+    fails = [
         c
-        for suite, task_filter in concrete
+        for suite, task_filter in specs
         for c in validate_suite(cfg, suite, task_filter=task_filter)
         if c.status == "FAIL"
     ]
-    if validation_fails:
-        specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
+    if fails:
         raise UsageError(
-            f"specs {specs_str!r} failed validation:\n  "
-            + "\n  ".join(f"{c.name}: {c.hint}" for c in validation_fails)
+            f"specs {_specs_str(req.specs)!r} failed validation:\n  "
+            + "\n  ".join(f"{c.name}: {c.hint}" for c in fails)
         )
 
-    # Captured before --no-mcp wipes the definitions below, so the run
-    # record says which servers it withheld.
-    mcp_servers_declared = sorted(cfg.mcp_servers)
 
-    if req.no_mcp:
-        if not cfg.mcp_servers:
-            raise UsageError(
-                "--no-mcp: no mcp_servers are declared in evals/config.yaml, "
-                "so the run would be identical to a normal one"
-            )
-        # Detaching every server is the same thing as declaring none, so
-        # staging, the preflight checks and the reports all follow without
-        # a second code path. Task selections are already validated above.
-        cfg = cfg.model_copy(update={"mcp_servers": {}})
-        # A tool trigger grades on MCP calls, which cannot happen with no
-        # server attached: the positives fail and the negatives pass on an
-        # empty trajectory. Skill triggers stay — routing does not need the
-        # tools it routes to. What the survivors select is cleared along with
-        # the definitions, since a selection naming a server no longer in
-        # config.yaml is a load-time error everywhere else.
-        tasks = [replace(t, mcp_servers=[]) for t in tasks if not t.target_tool]
-        if not tasks:
-            specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
-            raise UsageError(
-                f"every task in {specs_str} targets an MCP tool, so there is "
-                f"nothing left to run under --no-mcp"
-            )
+def _detach_mcp_servers(
+    cfg: Config, req: RunRequest, tasks: list[Task]
+) -> tuple[Config, list[Task]]:
+    """The config and tasks of a ``--no-mcp`` run."""
+    if not cfg.mcp_servers:
+        raise UsageError(
+            "--no-mcp: no mcp_servers are declared in evals/config.yaml, "
+            "so the run would be identical to a normal one"
+        )
+    # Detaching every server is the same thing as declaring none, so
+    # staging, the preflight checks and the reports all follow without
+    # a second code path. Task selections are already validated.
+    cfg = cfg.model_copy(update={"mcp_servers": {}})
+    # A tool trigger grades on MCP calls, which cannot happen with no
+    # server attached: the positives fail and the negatives pass on an
+    # empty trajectory. Skill triggers stay — routing does not need the
+    # tools it routes to. What the survivors select is cleared along with
+    # the definitions, since a selection naming a server no longer in
+    # config.yaml is a load-time error everywhere else.
+    tasks = [replace(t, mcp_servers=[]) for t in tasks if not t.target_tool]
+    if not tasks:
+        raise UsageError(
+            f"every task in {_specs_str(req.specs)} targets an MCP tool, so there "
+            f"is nothing left to run under --no-mcp"
+        )
+    return cfg, tasks
 
-    paths = RunPaths(cfg.evals_dir, new_run_id(cfg.evals_dir / "runs"))
-    paths.run_dir.mkdir(parents=True)
-    paths.reports_dir.mkdir()
 
-    provider = _provider_for(req)
-    model = _resolve_model(cfg, req)
+def _resolve_model(cfg: Config, req: RunRequest) -> str:
+    provider_cfg = cfg.provider(req.provider)
+    return provider_cfg.resolve_model(req.model or provider_cfg.default_model or "")
 
+
+def _resolve_skills_dirs(cfg: Config, req: RunRequest) -> Config:
+    """*cfg* with the skills directories this run stages from, which the
+    pre-run hook may have built just now."""
     hook_result = call_pre_run_hook(cfg, req.provider)
     if (
         hook_result is not None
@@ -413,63 +380,46 @@ def run(cfg: Config, req: RunRequest) -> int:
             "evals/config.yaml or evals/config.local.yaml, or return it from "
             "your pre_run_hook"
         )
+    missing = [str(d) for d in cfg.skills_dirs if not d.is_dir()]
+    if missing:
+        raise UsageError(f"skills_dirs: no such directory: {', '.join(missing)}")
+    return cfg
 
+
+def _skills_to_exclude(
+    cfg: Config, req: RunRequest, suites: dict[str, SuiteConfig]
+) -> frozenset[str]:
+    """The skills a reality check withholds from the bundle handed to the
+    harness: every one for ``--no-skills``, those the suites evaluate for
+    ``--without-skill``."""
+    if not req.skills_withheld:
+        return frozenset()
+    available = frozenset(name for name, _ in discover_skills(cfg.skills_dirs))
     if req.no_skills:
         # "Load nothing" is expressed as "exclude everything": staging then
         # copies no skill dir at all, and `skill_invoked` assertions treat
         # every skill as absent-by-design rather than as a failure.
-        skills_to_exclude = frozenset(
-            name for name, _ in discover_skills(cfg.skills_dirs)
-        )
+        return available
+    excluded: set[str] = set()
+    for suite, suite_config in suites.items():
+        evaluated = suite_config.evaluated_skills or [suite]
+        if available.isdisjoint(evaluated):
+            raise UsageError(
+                f"--without-skill: suite {suite!r} evaluates "
+                f"{', '.join(evaluated)}, which skills_dirs does not have, so "
+                f"there is nothing to withhold; name the skills it is about "
+                f"under evaluated_skills in its suite.yml"
+            )
+        excluded.update(evaluated)
+    return frozenset(excluded)
 
-    context = _build_scoring_context(
-        cfg, req, provider, paths, skills_excluded=skills_to_exclude
-    )
 
-    run_started = _utc_now_iso()
-    if req.no_skills:
-        run_mode = run_modes.NO_SKILLS
-    elif req.without_skill:
-        run_mode = run_modes.WITHOUT_SKILL
-    elif req.no_mcp:
-        run_mode = run_modes.NO_MCP
-    else:
-        run_mode = run_modes.NORMAL
-
-    banner = run_modes.banner_lines(run_mode, sorted(skills_to_exclude))
-    if banner:
-        for line in banner:
-            click.echo(line)
-        click.echo("")
-    elif req.no_triggers:
-        click.echo("Trigger tasks skipped (--no-triggers)")
-        click.echo("")
-
-    plan = PoolPlan(
-        tasks=tasks,
-        attempts_per_task=effective_k,
-        n_parallel=max(1, req.n_parallel),
-        # Dispatch attempts in attempt-number batches when every
-        # task in the plan is a fixtureless trigger: attempt-1 of every
-        # task in parallel, then attempt-2, etc. Each repeat hits the
-        # prompt cache populated by the prior attempt of the same task.
-        # Other plan shapes don't benefit — fixtures force per-task
-        # cwds, the cwd path is embedded in the system prompt, so
-        # different tasks get different cache prefixes regardless.
-        serial_within_task=bool(tasks)
-        and all(t.kind == "trigger" and not t.fixture for t in tasks),
-    )
-
-    attempt_reports: list[AttemptReport] = []
-    rate_limit_hit = False
-
-    # Materializes the default section when the run config omits this
-    # provider, so later lookups find one to read.
-    cfg.provider(req.provider)
-
-    # Provider-specific pre-run warnings (e.g. Claude Code warns if a
-    # blocked plugin is enabled in settings.json). Generic runner stays
-    # provider-agnostic — each provider owns its own check set.
+def _check_environment(cfg: Config, provider: Provider, tasks: list[Task]) -> None:
+    """Warn about what could spoil the results on this machine, and refuse a
+    run whose MCP servers are not usable."""
+    # Provider-specific pre-run warnings (e.g. Copilot CLI warns of personal
+    # skills that could leak in). Generic runner stays provider-agnostic —
+    # each provider owns its own check set.
     for warning in provider.pre_run_warnings(cfg):
         _emit_warning(warning)
 
@@ -477,172 +427,286 @@ def run(cfg: Config, req: RunRequest) -> int:
     # surface as the agent silently missing its tools, so refuse the run.
     # Only the servers the planned tasks attach are checked, so a run that
     # leaves a credentialed server out doesn't need its credential.
-    mcp_checks = mcp_preflight(cfg, provider, tasks)
-    mcp_fails = [c for c in mcp_checks if c.status == "FAIL"]
-    if mcp_fails:
+    checks = mcp_preflight(cfg, provider, tasks)
+    fails = [c for c in checks if c.status == "FAIL"]
+    if fails:
         raise UsageError(
             "mcp_servers are not usable:\n  "
-            + "\n  ".join(f"{c.name}: {c.hint}" for c in mcp_fails)
+            + "\n  ".join(f"{c.name}: {c.hint}" for c in fails)
         )
-    for warning in mcp_checks:
+    for warning in checks:
         if warning.status == "WARN":
             _emit_warning(warning)
 
-    _emit_run_header(
-        paths.run_id, req, plan, model, effective_k, concrete, tags_excluded
-    )
 
-    attempt_starts: dict[tuple[str, str, int], float] = {}
-    heartbeat = _Heartbeat(
-        total=plan.attempts_per_task * len(plan.tasks),
-        n_parallel=plan.n_parallel,
-        interval=_heartbeat_interval(),
-        enabled=_heartbeat_enabled(),
-    )
+@contextlib.contextmanager
+def _run_tmp_root(*, cleanup: bool) -> Iterator[Path]:
+    """The ephemeral /tmp root attempt cwds live under — the path Claude sees
+    in its system prompt contains no "evals/runs/..." markers.
 
-    def _on_attempt_start(task: Task, attempt_n: int) -> None:
+    The prefix is intentionally the stdlib default (`tmp`) — any
+    eval-identifying string here (e.g. `agent-exam-run-`) would leak
+    into Claude's system prompt via the cwd path.
+    """
+    path = Path(tempfile.mkdtemp())
+    try:
+        yield path
+    finally:
+        forget_mcp_staging(path)
+        if cleanup:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+class _Progress:
+    """Tells the user how the attempts of a run go, and keeps their grades."""
+
+    def __init__(self, plan: PoolPlan) -> None:
+        self.attempts_planned = plan.attempts_per_task * len(plan.tasks)
+        self.reports: list[AttemptReport] = []
+        self._starts: dict[tuple[str, str, int], float] = {}
+        self._scoring_since = 0.0
+        self._heartbeat = _Heartbeat(
+            total=self.attempts_planned,
+            n_parallel=plan.n_parallel,
+            interval=_heartbeat_interval(),
+            enabled=_heartbeat_enabled(),
+        )
+
+    def __enter__(self) -> None:
+        self._heartbeat.start()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._heartbeat.stop()
+
+    @property
+    def started(self) -> bool:
+        return bool(self._starts)
+
+    def attempt_started(self, task: Task, attempt_n: int) -> None:
         key = (task.suite, task.name, attempt_n)
-        attempt_starts[key] = time.monotonic()
-        heartbeat.attempt_started(key)
+        self._starts[key] = time.monotonic()
+        self._heartbeat.attempt_started(key)
         click.echo(
             click.style("started", fg="blue")
             + f"  {task.suite}::{task.name} attempt-{attempt_n}"
         )
 
-    # Attempt cwds live under an ephemeral /tmp root — the path Claude sees
-    # in its system prompt contains no "evals/runs/..." markers.
-    #
-    # Prefix is intentionally the stdlib default (`tmp`) — any
-    # eval-identifying string here (e.g. `agent-exam-run-`) would leak
-    # into Claude's system prompt via the cwd path.
-    run_tmp_root = Path(tempfile.mkdtemp())
+    def attempt_scoring(self, outcome: AttemptOutcome) -> None:
+        """Scoring can be slow when judge assertions dispatch LLM calls. Emit
+        a line so the user sees the phase change rather than wondering if the
+        attempt hung."""
+        self._heartbeat.attempt_scoring(
+            (outcome.suite, outcome.task_name, outcome.attempt_n)
+        )
+        click.echo(
+            click.style("scoring", fg="blue")
+            + f"  {outcome.suite}::{outcome.task_name} attempt-{outcome.attempt_n}"
+        )
+        self._scoring_since = time.monotonic()
+
+    def attempt_finished(self, report: AttemptReport) -> None:
+        self.reports.append(report)
+        key = (report.suite, report.task, report.attempt)
+        self._heartbeat.attempt_finished(key)
+        now = time.monotonic()
+        _emit_progress(report, now - self._starts[key], now - self._scoring_since)
+
+
+def _run_attempts(
+    outcomes: Iterator[AttemptOutcome],
+    tasks: list[Task],
+    cfg: Config,
+    context: ScoringContext,
+    progress: _Progress,
+) -> None:
+    """Score the attempts as they finish."""
     session_checked = False
-    heartbeat.start()
-    try:
-        try:
-            for outcome in run_plan(
-                cfg,
-                plan,
-                run_tmp_root,
-                req.provider,
-                model,
-                paths,
-                on_attempt_start=_on_attempt_start,
-                skills_to_exclude=skills_to_exclude,
+    for outcome in outcomes:
+        if not session_checked and outcome.run_result is not None:
+            # Provider-specific checks on what the first finished
+            # attempt reveals about the skills under test, so a run
+            # that can only score misses says so while there is still
+            # time to abandon it. Generic runner stays
+            # provider-agnostic and just prints what comes back.
+            session_checked = True
+            for warning in context.provider.session_checks(
+                outcome.run_result, cfg, skills_excluded=context.skills_excluded
             ):
-                if not session_checked and outcome.run_result is not None:
-                    # Provider-specific checks on what the first finished
-                    # attempt reveals about the skills under test, so a run
-                    # that can only score misses says so while there is still
-                    # time to abandon it. Generic runner stays
-                    # provider-agnostic and just prints what comes back.
-                    session_checked = True
-                    for warning in provider.session_checks(outcome.run_result, cfg):
-                        if warning.status != "OK":
-                            _emit_warning(warning)
-                key = (outcome.suite, outcome.task_name, outcome.attempt_n)
-                heartbeat.attempt_scoring(key)
-                # Scoring can be slow when judge assertions dispatch LLM
-                # calls. Emit a line so the user sees the phase change
-                # rather than wondering if the attempt hung.
-                _emit_scoring_start(outcome)
-                score_t0 = time.monotonic()
-                try:
-                    report = _score_outcome(outcome, tasks, context, req.provider)
-                except RateLimitExhausted:
-                    raise
-                except Exception as exc:
-                    # One attempt failing to score (judge timeout, judge
-                    # process crash) marks that attempt as an error; the rest
-                    # of the run still scores and lands in run.json.
-                    task = _lookup_task(tasks, outcome.suite, outcome.task_name)
-                    report = score_attempt(
-                        task,
-                        outcome.attempt_n,
-                        run_result=None,
-                        attempt_cwd=outcome.attempt_cwd,
-                        error_verdict="error",
-                    )
-                    click.echo(f"scoring error: {exc!r}", err=True)
-                attempt_reports.append(report)
-                heartbeat.attempt_finished(key)
-                elapsed = _elapsed(attempt_starts, report)
-                scoring_elapsed = time.monotonic() - score_t0
-                _emit_progress(report, elapsed, scoring_elapsed)
-        except RateLimitExhausted as exc:
-            rate_limit_hit = True
-            click.echo(f"rate-limit exhausted: {exc}", err=True)
-    finally:
-        heartbeat.stop()
-        forget_mcp_staging(run_tmp_root)
-        if req.cleanup_tmp_root:
-            shutil.rmtree(run_tmp_root, ignore_errors=True)
-
-    run_finished = _utc_now_iso()
-    attempt_reports.sort(key=lambda a: (a.suite, a.task, a.attempt))
-    report_ts = _report_timestamp()
-    write_json(
-        paths.report_file(report_ts),
-        report_to_dict(run_started, run_finished, scope=None, attempts=attempt_reports),
-    )
-    write_json(
-        paths.run_json,
-        _format_run_json(
-            run_id=paths.run_id,
-            run_mode=run_mode,
-            started=run_started,
-            finished=run_finished,
-            config={
-                "k": effective_k,
-                "models": [model],
-                "n_parallel": plan.n_parallel,
-                "without_skill": req.without_skill,
-                "no_skills": req.no_skills,
-                "no_mcp": req.no_mcp,
-                "mcp_servers": mcp_servers_declared,
-                "no_triggers": drop_triggers,
-                "skills_excluded": sorted(skills_to_exclude),
-                "tags": sorted(req.tags),
-                "exclude_tags": sorted(req.exclude_tags),
-                "all_tags": req.all_tags,
-                "tasks_excluded_by_tag": dict(sorted(tags_excluded.items())),
-                "specs_requested": [f"{s}::{t}" if t else s for s, t in req.specs],
-                "provider": req.provider,
-                "tmp_root": str(run_tmp_root),
-            },
-        ),
-    )
-
-    _print_summary(paths)
-    if rate_limit_hit:
-        return 3
-    # Reality-check runs are informational — don't translate assertion
-    # failures into a non-zero exit code. Framework errors would have
-    # bubbled up before this point.
-    if req.reality_check:
-        return 0
-    # Known-issue outcomes don't gate the suite: the whole point of the
-    # annotation is to land a failing check without failing the run.
-    # Only a plain `fail` / `timeout` / `error` is suite-fatal.
-    non_gating = {"pass", "known_issue", "unexpected_pass"}
-    return 0 if all(a.verdict in non_gating for a in attempt_reports) else 1
+                if warning.status != "OK":
+                    _emit_warning(warning)
+        progress.attempt_scoring(outcome)
+        progress.attempt_finished(_score_outcome(outcome, tasks, context))
 
 
 def _score_outcome(
-    outcome: AttemptOutcome,
-    tasks: list[Task],
-    context: ScoringContext,
-    provider_name: str,
+    outcome: AttemptOutcome, tasks: list[Task], context: ScoringContext
 ) -> AttemptReport:
     task = _lookup_task(tasks, outcome.suite, outcome.task_name)
-    return score_attempt(
-        task,
-        outcome.attempt_n,
-        outcome.run_result,
-        outcome.attempt_cwd,
-        error_verdict=outcome.error_verdict,
-        context=context,
-        provider_name=provider_name,
+    try:
+        return score_attempt(
+            task,
+            outcome.attempt_n,
+            outcome.run_result,
+            outcome.attempt_cwd,
+            error_verdict=outcome.error_verdict,
+            context=context,
+            provider_name=context.provider.name,
+        )
+    except RateLimitExhausted:
+        raise
+    except Exception as exc:
+        # One attempt failing to score (judge timeout, judge
+        # process crash) marks that attempt as an error; the rest
+        # of the run still scores and lands in run.json.
+        click.echo(f"scoring error: {exc!r}", err=True)
+        return score_attempt(
+            task,
+            outcome.attempt_n,
+            run_result=None,
+            attempt_cwd=outcome.attempt_cwd,
+            error_verdict="error",
+        )
+
+
+def _stop_reason(exc: BaseException) -> str:
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted"
+    if isinstance(exc, SystemExit):
+        return "terminated"
+    return str(exc) or repr(exc)
+
+
+def run(cfg: Config, req: RunRequest) -> int:
+    selection = _select_tasks(cfg, req)
+    tasks = selection.tasks
+    _validate_suites(cfg, req, selection.specs)
+    # Captured before --no-mcp wipes the definitions, so the run
+    # record says which servers it withheld.
+    mcp_servers_declared = sorted(cfg.mcp_servers)
+    if req.no_mcp:
+        cfg, tasks = _detach_mcp_servers(cfg, req, tasks)
+
+    provider = get_provider(req.provider)
+    model = _resolve_model(cfg, req)
+    cfg = _resolve_skills_dirs(cfg, req)
+    skills_to_exclude = _skills_to_exclude(cfg, req, selection.suites)
+    _emit_banner(req, skills_to_exclude)
+    _check_environment(cfg, provider, tasks)
+
+    plan = PoolPlan(
+        tasks=tasks,
+        attempts_per_task=req.k,
+        n_parallel=max(1, req.n_parallel),
+        # Send one attempt of every task ahead of the rest when all of them
+        # share a cwd, so that the others hit the prompt cache it populated.
+        # Other plan shapes don't benefit — the cwd path is embedded in the
+        # system prompt, so different cwds get different cache prefixes
+        # regardless.
+        serial_within_task=all(shares_cwd(t) for t in tasks),
+    )
+    judge_call = build_judge_call(cfg, provider)
+    run_started = utc_now_iso()
+    # Last of all, so that `latest` is not a run that could not start.
+    paths = RunPaths(cfg.evals_dir, new_run_id(cfg.evals_dir / "runs"))
+    paths.run_dir.mkdir(parents=True)
+    paths.reports_dir.mkdir()
+    _emit_run_header(paths.run_id, req, plan, model, selection)
+
+    context = ScoringContext(
+        provider=provider,
+        judge_call=judge_call,
+        judge_cache=JudgeCache(paths.judge_cache),
+        judge_pass_on=list(cfg.judge.pass_on),
+        skills_excluded=skills_to_exclude,
+    )
+    progress = _Progress(plan)
+    stopped_by: BaseException | None = None
+    with _run_tmp_root(cleanup=req.cleanup_tmp_root) as run_tmp_root:
+        outcomes = run_plan(
+            cfg,
+            plan,
+            run_tmp_root,
+            req.provider,
+            model,
+            paths,
+            on_attempt_start=progress.attempt_started,
+            skills_to_exclude=skills_to_exclude,
+        )
+        try:
+            # Closing the outcomes is what stops the attempts still going.
+            with progress, contextlib.closing(outcomes):
+                _run_attempts(outcomes, tasks, cfg, context, progress)
+        except BaseException as exc:
+            stopped_by = exc
+            raise
+        finally:
+            if progress.started:
+                run_config = {
+                    "k": plan.attempts_per_task,
+                    "models": [model],
+                    "n_parallel": plan.n_parallel,
+                    "without_skill": req.without_skill,
+                    "no_skills": req.no_skills,
+                    "no_mcp": req.no_mcp,
+                    "mcp_servers": mcp_servers_declared,
+                    "no_triggers": req.drops_triggers,
+                    "skills_excluded": sorted(skills_to_exclude),
+                    "tags": sorted(req.tags),
+                    "exclude_tags": sorted(req.exclude_tags),
+                    "all_tags": req.all_tags,
+                    "tasks_excluded_by_tag": dict(
+                        sorted(selection.tags_excluded.items())
+                    ),
+                    "specs_requested": [_specs_str([spec]) for spec in req.specs],
+                    "provider": req.provider,
+                    "tmp_root": str(run_tmp_root),
+                }
+                _write_results(
+                    paths, req, run_started, run_config, progress, stopped_by
+                )
+                _print_summary(paths, progress, stopped_by)
+            else:
+                shutil.rmtree(paths.run_dir)
+    return exit_code(progress.reports, req.run_mode)
+
+
+def _write_results(
+    paths: RunPaths,
+    req: RunRequest,
+    run_started: str,
+    run_config: dict,
+    progress: _Progress,
+    stopped_by: BaseException | None,
+) -> None:
+    run_finished = utc_now_iso()
+    write_json(
+        paths.report_file(report_timestamp()),
+        report_to_dict(
+            run_started,
+            run_finished,
+            scope=None,
+            attempts=sorted(
+                progress.reports, key=lambda a: (a.suite, a.task, a.attempt)
+            ),
+        ),
+    )
+    write_json(
+        paths.run_json,
+        {
+            "schema_version": 1,
+            "run_id": paths.run_id,
+            "run_mode": req.run_mode,
+            "started_at": run_started,
+            "finished_at": run_finished,
+            "incomplete": None
+            if stopped_by is None
+            else {
+                "reason": _stop_reason(stopped_by),
+                "attempts_planned": progress.attempts_planned,
+                "attempts_finished": len(progress.reports),
+            },
+            "config": run_config,
+        },
     )
 
 
@@ -653,7 +717,7 @@ def _lookup_task(tasks: list[Task], suite: str, name: str) -> Task:
     raise KeyError(f"task {suite}::{name} not found in plan")
 
 
-def _emit_warning(check) -> None:
+def _emit_warning(check: CheckResult) -> None:
     """Print a provider-returned CheckResult as a yellow stderr line."""
     line = f"[{check.status}] {check.name}"
     if check.hint:
@@ -661,32 +725,37 @@ def _emit_warning(check) -> None:
     click.echo(click.style(line, fg="yellow"), err=True)
 
 
+def _emit_banner(req: RunRequest, skills_to_exclude: frozenset[str]) -> None:
+    lines = run_modes.banner_lines(req.run_mode, sorted(skills_to_exclude))
+    if not lines and req.no_triggers:
+        lines = ["Trigger tasks skipped (--no-triggers)"]
+    for line in lines:
+        click.echo(line)
+    if lines:
+        click.echo("")
+
+
 def _tags_excluded_str(counts: dict[str, int]) -> str:
     return ", ".join(f"{tag} ({n})" for tag, n in sorted(counts.items()))
 
 
 def _emit_run_header(
-    run_id: str,
-    req: RunRequest,
-    plan: PoolPlan,
-    model: str,
-    effective_k: int,
-    concrete: list[tuple[str, str | None]],
-    tags_excluded: dict[str, int],
+    run_id: str, req: RunRequest, plan: PoolPlan, model: str, selection: _Selection
 ) -> None:
+    concrete, tags_excluded = selection.specs, selection.tags_excluded
     total_attempts = plan.attempts_per_task * len(plan.tasks)
     task_count = len(plan.tasks)
     task_word = "task" if task_count == 1 else "tasks"
     parallelism = min(plan.n_parallel, total_attempts)
     click.echo(f"Run:      {run_id}")
-    specs_str = ", ".join(f"{s}::{t}" if t else s for s, t in req.specs)
+    specs_str = _specs_str(req.specs)
     if req.specs != concrete:
-        expanded = ", ".join(f"{s}::{t}" if t else s for s, t in concrete)
-        specs_str = f"{specs_str} → {expanded}"
+        specs_str = f"{specs_str} → {_specs_str(concrete)}"
     label = "Suite" if len(concrete) == 1 else "Specs"
     click.echo(
         f"{label}:    {specs_str} "
-        f"({task_count} {task_word} × k={effective_k} = {total_attempts} attempts)"
+        f"({task_count} {task_word} × k={plan.attempts_per_task} "
+        f"= {total_attempts} attempts)"
     )
     if tags_excluded:
         total = sum(tags_excluded.values())
@@ -698,23 +767,8 @@ def _emit_run_header(
     click.echo("")
 
 
-def _elapsed(
-    starts: dict[tuple[str, str, int], float], report: AttemptReport
-) -> float | None:
-    key = (report.suite, report.task, report.attempt)
-    start = starts.get(key)
-    return time.monotonic() - start if start is not None else None
-
-
-def _emit_scoring_start(outcome: AttemptOutcome) -> None:
-    click.echo(
-        click.style("scoring", fg="blue")
-        + f"  {outcome.suite}::{outcome.task_name} attempt-{outcome.attempt_n}"
-    )
-
-
 def _emit_progress(
-    report: AttemptReport, elapsed: float | None, scoring_elapsed: float | None
+    report: AttemptReport, elapsed: float, scoring_elapsed: float
 ) -> None:
     verdict = report.verdict.upper()
     # KNOWN_ISSUE     = yellow       (still failing, acknowledged).
@@ -727,19 +781,21 @@ def _emit_progress(
     }.get(verdict)
     # Widen the column so the longer verdict labels don't misalign.
     tag = click.style(f"{verdict:<16}", fg=color) if color else f"{verdict:<16}"
-    parts = []
-    if elapsed is not None:
-        parts.append(f"{elapsed:.0f}s total")
-    if scoring_elapsed is not None:
-        parts.append(f"{scoring_elapsed:.0f}s scoring")
-    suffix = f"  ({', '.join(parts)})" if parts else ""
-    click.echo(f"{tag} {report.suite}::{report.task} attempt-{report.attempt}{suffix}")
+    click.echo(
+        f"{tag} {report.suite}::{report.task} attempt-{report.attempt}"
+        f"  ({elapsed:.0f}s total, {scoring_elapsed:.0f}s scoring)"
+    )
 
 
-def _print_summary(paths: RunPaths) -> None:
+def _print_summary(
+    paths: RunPaths, progress: _Progress, stopped_by: BaseException | None
+) -> None:
     click.echo("")
+    if stopped_by is not None:
+        click.echo(
+            f"Incomplete:  {len(progress.reports)} of "
+            f"{progress.attempts_planned} attempts finished"
+        )
     click.echo(f"Run dir:     {paths.run_dir}")
-    reports = sorted(paths.reports_dir.glob("*.json"))
-    if reports:
-        click.echo(f"Report:      {reports[-1]}")
+    click.echo(f"Report:      {max(paths.reports_dir.glob('*.json'))}")
     click.echo("Inspect:     uv run agent-exam show latest")

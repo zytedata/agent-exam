@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent_exam.judge.parse import parse_verdict
+from agent_exam.judge.parse import parse_verdict, verdict_passes
 
 
 def test_canonical_yes():
@@ -31,15 +31,15 @@ def test_case_insensitive():
     assert v == "YES"
 
 
-def test_missing_verdict_returns_unclear():
+def test_missing_verdict_is_told_from_a_stated_unclear():
     v, r = parse_verdict("Just some text, no verdict marker here.")
-    assert v == "UNCLEAR"
+    assert v is None
     assert "Just some text" in r
 
 
 def test_empty_response():
     v, _r = parse_verdict("")
-    assert v == "UNCLEAR"
+    assert v is None
 
 
 def test_multiline_reasoning_preserved():
@@ -67,3 +67,54 @@ def test_last_verdict_wins():
 def test_trailing_noise_tolerated(suffix: str):
     v, _ = parse_verdict(f"reason\nVERDICT: YES{suffix}")
     assert v == "YES"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "**VERDICT:** YES",
+        "**VERDICT**: YES",
+        "VERDICT: **YES**",
+        "**VERDICT: YES**",
+        "`VERDICT: YES`",
+        "## VERDICT: YES",
+        "VERDICT: YES - the file is there",
+    ],
+)
+def test_markdown_around_the_verdict(line: str):
+    assert parse_verdict(f"reason\n{line}") == ("YES", "reason")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "VERDICT: YES | NO | UNCLEAR",
+        "**VERDICT:** YES / NO / UNCLEAR",
+        "(as asked: VERDICT: YES | NO | UNCLEAR)",
+        "The agent wrote VERDICT: YES into the file itself.",
+        "> VERDICT: YES",
+        "VERDICT: YESTERDAY",
+    ],
+)
+def test_not_the_judges_own_verdict(line: str):
+    assert parse_verdict(f"reason\n{line}")[0] is None
+    # Whichever side of it the actual verdict is on.
+    assert parse_verdict(f"VERDICT: NO\n{line}")[0] == "NO"
+    assert parse_verdict(f"{line}\nVERDICT: NO")[0] == "NO"
+
+
+@pytest.mark.parametrize(
+    ("verdict", "pass_on", "expected"),
+    [
+        ("YES", ["YES"], True),
+        ("YES", ["yes"], True),
+        ("YES", [" y "], True),
+        ("UNCLEAR", ["YES", "un"], True),
+        ("NO", ["YES"], False),
+        ("YES", ["YES!"], False),
+        ("NO", ["", " "], False),
+        ("NO", [], False),
+    ],
+)
+def test_pass_on_is_a_case_insensitive_prefix_match(verdict, pass_on, expected):
+    assert verdict_passes(verdict, pass_on) is expected

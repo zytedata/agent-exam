@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from agent_exam.providers.claude_code.skill_detect import (
     detect_from_input,
     detect_from_partial,
@@ -18,6 +20,12 @@ def test_partial_detects_read_skill_md():
         detect_from_partial("Read", '{"file_path":"/x/skills/scrape/SKILL.md"}')
         == "scrape"
     )
+
+
+def test_windows_paths():
+    path = r"C:\x\skills\scrape\SKILL.md"
+    assert detect_from_input("Read", {"file_path": path}) == ("scrape", "skill_md_read")
+    assert detect_from_partial("Read", json.dumps({"file_path": path})) == "scrape"
 
 
 def test_partial_misses_on_non_skill_tools():

@@ -7,12 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..errors import FrameworkError
 from ..providers import get_provider
 from ..providers.base import Provider
-from ..schemas import TextBlock
+from ..ratelimit import with_retries
+from .format_trajectory import final_output_text
 
 if TYPE_CHECKING:
     from ..config import Config
+    from ..schemas import RunResult
 
 CallFn = Callable[[str], str]
 """Abstract "call the judge with this prompt, get its text response" function.
@@ -38,6 +41,8 @@ class JudgeCall:
     provider_options: dict = field(default_factory=dict)
     timeout_seconds: int = 60
     agent_timeout_seconds: int = 300
+    include_trajectory: bool = True
+    """Whether a judge sees the transcript, for an assertion that doesn't say."""
 
 
 def build_judge_call(cfg: Config, harness: Provider) -> JudgeCall:
@@ -63,30 +68,39 @@ def build_judge_call(cfg: Config, harness: Provider) -> JudgeCall:
         provider_options={"extra_args": list(provider_cfg.extra_args)},
         timeout_seconds=cfg.judge.timeout_seconds,
         agent_timeout_seconds=cfg.judge.agent_timeout_seconds,
+        include_trajectory=cfg.judge.include_trajectory,
     )
 
 
-def _last_assistant_text(turns) -> str:
-    for turn in reversed(turns):
-        if turn.role != "assistant":
-            continue
-        parts = [b.text for b in turn.content if isinstance(b, TextBlock)]
-        return "\n".join(p for p in parts if p is not None)
-    return ""
+def _reply(result: RunResult) -> str:
+    """The text of the judge's last turn.
+
+    A judge that ends without any said nothing about the criterion, so that is
+    a failure of the call and not a verdict.
+    """
+    text = final_output_text(result.trajectory)
+    if not text.strip():
+        raise FrameworkError("the judge ended without a reply")
+    return text
 
 
 def call_judge(jc: JudgeCall, prompt: str) -> str:
     """Invoke the judge, return the last assistant turn's text."""
     with tempfile.TemporaryDirectory(prefix="agent-exam-judge-") as tmp:
-        run_result = jc.provider.invoke(
-            prompt=prompt,
-            model=jc.judge_model,
-            cwd=Path(tmp),
-            provider_options=jc.provider_options,
-            stop_on_first_trigger=False,
-            timeout_seconds=jc.timeout_seconds,
+        # A directory of its own, since harness adapters keep files next to it.
+        cwd = Path(tmp) / "cwd"
+        cwd.mkdir()
+        run_result = with_retries(
+            lambda: jc.provider.invoke(
+                prompt=prompt,
+                model=jc.judge_model,
+                cwd=cwd,
+                provider_options=jc.provider_options,
+                stop_on_first_trigger=False,
+                timeout_seconds=jc.timeout_seconds,
+            )
         )
-    return _last_assistant_text(run_result.trajectory)
+    return _reply(run_result)
 
 
 def call_judge_agent(jc: JudgeCall, prompt: str, attempt_cwd: Path) -> str:
@@ -114,12 +128,14 @@ def call_judge_agent(jc: JudgeCall, prompt: str, attempt_cwd: Path) -> str:
             shutil.copytree(attempt_cwd, judge_cwd, symlinks=False)
         else:
             judge_cwd.mkdir()
-        run_result = jc.provider.invoke(
-            prompt=prompt,
-            model=jc.judge_model,
-            cwd=judge_cwd,
-            provider_options=options,
-            stop_on_first_trigger=False,
-            timeout_seconds=jc.agent_timeout_seconds,
+        run_result = with_retries(
+            lambda: jc.provider.invoke(
+                prompt=prompt,
+                model=jc.judge_model,
+                cwd=judge_cwd,
+                provider_options=options,
+                stop_on_first_trigger=False,
+                timeout_seconds=jc.agent_timeout_seconds,
+            )
         )
-    return _last_assistant_text(run_result.trajectory)
+    return _reply(run_result)

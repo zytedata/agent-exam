@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from fixtures.canned_run_result import assistant_turn, run_result, text, user_turn
+import pytest
+from fixtures.canned_run_result import (
+    assistant_turn,
+    run_result,
+    text,
+    tool_call,
+    user_turn,
+)
 
 from agent_exam.assertions import judge
 from agent_exam.assertions.judge import JudgeConfig
+from agent_exam.errors import FrameworkError
 from agent_exam.judge import JudgeCache, JudgeCall
 from agent_exam.providers.base import Provider
 from agent_exam.schemas import Metrics, RunResult, TextBlock, Tokens, Turn
@@ -166,6 +175,82 @@ def test_cache_miss_on_different_output(tmp_path, cwd):
     assert len(prov.invocations) == 2
 
 
+def test_attempts_that_end_alike_are_judged_apart(tmp_path, cwd):
+    """The judge sees the whole trajectory, so what came before the same final
+    message makes a different case."""
+    ctx = _context(tmp_path / "c.json")
+    for command in ("gh release create", "cat ~/.netrc"):
+        trajectory = [
+            user_turn("release it"),
+            assistant_turn(tool_call("Bash", input_={"command": command})),
+            assistant_turn(text("Done.")),
+        ]
+        r = judge.check(_cfg(), run_result(trajectory), cwd, context=ctx)
+        assert r.details["cache"] == "miss"
+        assert command in ctx.judge_call.provider.invocations[-1]["prompt"]
+
+
+def test_cache_miss_on_different_include_trajectory(tmp_path, cwd):
+    ctx = _context(tmp_path / "c.json")
+    for include_trajectory in (False, True):
+        cfg = _cfg(include_trajectory=include_trajectory)
+        r = judge.check(cfg, run_result(_trajectory()), cwd, context=ctx)
+        assert r.details["cache"] == "miss"
+
+
+def test_cache_miss_on_different_judge_provider(tmp_path, cwd):
+    """Also when neither provider names a model."""
+    ctx = _context(tmp_path / "c.json")
+    ctx.judge_call.judge_model = ""
+    judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    ctx.judge_call.provider.name = "other"
+    r = judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    assert r.details["cache"] == "miss"
+
+
+@pytest.mark.parametrize("reply", ["", " \n"])
+def test_a_judge_without_a_reply_is_an_error(tmp_path, cwd, reply):
+    ctx = _context(tmp_path / "c.json", response=reply)
+    with pytest.raises(FrameworkError, match="without a reply"):
+        judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    assert len(ctx.judge_cache) == 0
+
+
+def test_only_a_stated_verdict_is_cached(tmp_path, cwd):
+    ctx = _context(tmp_path / "c.json", response="no marker here")
+    judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    ctx.judge_call.provider.response = "ok.\nVERDICT: UNCLEAR"
+    r = judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    assert r.details["cache"] == "miss"
+    r = judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    assert r.details["cache"] == "hit"
+
+
+def test_works_without_a_cache(tmp_path, cwd):
+    ctx = replace(_context(tmp_path / "c.json"), judge_cache=None)
+    r = judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    assert r.pass_
+
+
+def test_pass_on_matches_a_prefix_in_any_case(tmp_path, cwd):
+    ctx = _context(tmp_path / "c.json", pass_on=["y"])
+    assert judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx).pass_
+    r = judge.check(_cfg(pass_on=["n"]), run_result(_trajectory()), cwd, context=ctx)
+    assert not r.pass_
+
+
+def test_nothing_is_left_next_to_the_judges_tmp_dir(tmp_path, cwd, monkeypatch):
+    """Adapters keep the raw stream beside the cwd they are given."""
+    tmp_root = tmp_path / "tmp"
+    tmp_root.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_root))
+    ctx = _context(tmp_path / "c.json")
+    judge.check(_cfg(), run_result(_trajectory()), cwd, context=ctx)
+    judge_cwd = ctx.judge_call.provider.invocations[0]["cwd"]
+    assert judge_cwd.parent.parent == tmp_root
+    assert not list(tmp_root.iterdir())
+
+
 def test_missing_context_fails_fast(cwd):
     r = judge.check(_cfg(), run_result(_trajectory()), cwd, context=None)
     assert not r.pass_
@@ -183,3 +268,18 @@ def test_include_trajectory_false_shortens_prompt(tmp_path, cwd):
     prov: _StubProvider = ctx.judge_call.provider  # type: ignore[assignment]
     prompt = prov.invocations[0]["prompt"]
     assert "AGENT'S TRAJECTORY:" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("default", "own", "included"),
+    [(False, None, False), (False, True, True), (True, False, False)],
+)
+def test_the_assertion_overrides_the_configured_include_trajectory(
+    tmp_path, cwd, default, own, included
+):
+    ctx = _context(tmp_path / "c.json")
+    ctx.judge_call.include_trajectory = default
+    cfg = _cfg(include_trajectory=own)
+    judge.check(cfg, run_result(_trajectory()), cwd, context=ctx)
+    prompt = ctx.judge_call.provider.invocations[0]["prompt"]
+    assert ("AGENT'S TRAJECTORY:" in prompt) is included

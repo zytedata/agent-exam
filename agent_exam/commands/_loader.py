@@ -9,30 +9,26 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..artifacts import RunPaths
 from ..errors import UsageError
-from ..ids import list_run_ids, resolve_run_id
+from ..ids import chronological, list_run_ids, resolve_run_id
+from ..run_modes import NORMAL
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 @dataclass
 class Report:
-    timestamp: str  # filename stem e.g. "2026-04-23-1423"
+    timestamp: str  # filename stem e.g. "2026-04-23-142300"
     path: Path
-    started_at: str
-    finished_at: str
-    scope: dict | None
-    attempts: list[dict]  # raw entries from the report file
-
-    def covers(self, suite: str, task: str, attempt_n: int | None = None) -> bool:
-        for a in self.attempts:
-            if a["suite"] != suite or a["task"] != task:
-                continue
-            if attempt_n is None or a["attempt"] == attempt_n:
-                return True
-        return False
+    # Entries from the report file, each with the timestamp of the report it
+    # is from under "report".
+    attempts: list[dict]
 
 
 @dataclass
@@ -43,8 +39,33 @@ class RunData:
     reports: list[Report]  # sorted oldest first
 
     @property
+    def run_mode(self) -> str:
+        return self.run_json.get("run_mode", NORMAL)
+
+    @property
+    def provider(self) -> str:
+        return self.run_json.get("config", {}).get("provider") or ""
+
+    @property
+    def shortfall(self) -> str:
+        """How far a run that was cut short got; empty for one that was not."""
+        cut = self.run_json.get("incomplete")
+        if not cut:
+            return ""
+        return f"{cut['attempts_finished']} of {cut['attempts_planned']} attempts"
+
+    @property
     def latest_report(self) -> Report | None:
-        return self.reports[-1] if self.reports else None
+        """The newest report, completed with the newest verdict of each attempt
+        it did not grade: a rescore of one task says nothing of the others.
+        """
+        if not self.reports:
+            return None
+        newest: dict[tuple[str, str, int], dict] = {}
+        for report in self.reports:
+            for a in report.attempts:
+                newest[a["suite"], a["task"], a["attempt"]] = a
+        return replace(self.reports[-1], attempts=[newest[k] for k in sorted(newest)])
 
     def report_for(self, timestamp: str | None) -> Report | None:
         if timestamp is None:
@@ -54,19 +75,6 @@ class RunData:
                 return r
         return None
 
-    def latest_for_task(
-        self, suite: str, task: str, attempt_n: int | None = None
-    ) -> dict | None:
-        """Walk newest→oldest, return the first attempt entry that covers scope."""
-        for r in reversed(self.reports):
-            for a in r.attempts:
-                if a["suite"] != suite or a["task"] != task:
-                    continue
-                if attempt_n is not None and a["attempt"] != attempt_n:
-                    continue
-                return a
-        return None
-
     def load_attempt_metadata(
         self, suite: str, task: str, attempt_n: int
     ) -> dict | None:
@@ -74,6 +82,28 @@ class RunData:
         if not p.exists():
             return None
         return json.loads(p.read_text())
+
+    def harness_for(self, suite: str, task: str) -> str:
+        """What ran a task here, as `harness_label` has it."""
+        task_dir = self.paths.artifacts_dir / suite / task
+        return harness_label(
+            json.loads(path.read_text())
+            for path in task_dir.glob("attempt-*/attempt.json")
+        )
+
+
+def harness_label(attempt_jsons: Iterable[dict]) -> str:
+    """The harness and model behind some attempts, `<harness> (<model>)`; empty
+    when there is no attempt.
+
+    An attempt cut short may not have learned which model the harness chose,
+    which is for the other attempts to tell then.
+    """
+    ran = {(a.get("provider") or "?", a.get("model") or "") for a in attempt_jsons}
+    ran = {(provider, model) for provider, model in ran if model} or ran
+    return ", ".join(
+        f"{provider} ({model or 'default'})" for provider, model in sorted(ran)
+    )
 
 
 @dataclass
@@ -94,18 +124,12 @@ def _read_reports(paths: RunPaths) -> list[Report]:
     if not paths.reports_dir.is_dir():
         return []
     out: list[Report] = []
-    for p in sorted(paths.reports_dir.glob("*.json")):
+    for p in sorted(
+        paths.reports_dir.glob("*.json"), key=lambda p: chronological(p.stem)
+    ):
         data = json.loads(p.read_text())
-        out.append(
-            Report(
-                timestamp=p.stem,
-                path=p,
-                started_at=data.get("started_at", ""),
-                finished_at=data.get("finished_at", ""),
-                scope=data.get("scope"),
-                attempts=list(data.get("attempts", [])),
-            )
-        )
+        attempts = [{**a, "report": p.stem} for a in data.get("attempts", [])]
+        out.append(Report(timestamp=p.stem, path=p, attempts=attempts))
     return out
 
 
@@ -123,6 +147,35 @@ def load_run(evals_dir: Path, run_id_spec: str) -> RunData:
 
 def list_runs(evals_dir: Path) -> list[str]:
     return list_run_ids(evals_dir / "runs")
+
+
+def previous_runs(
+    evals_dir: Path, data: RunData, tasks: Iterable[tuple[str, str]]
+) -> dict[tuple[str, str], RunData]:
+    """For each (suite, task), the last run before *data* to compare it with:
+    one that ran the task in the same mode, on the same harness and model.
+
+    Tasks without such a run are left out.
+    """
+    wanted = {key: harness for key in tasks if (harness := data.harness_for(*key))}
+    found: dict[tuple[str, str], RunData] = {}
+    ids = list_runs(evals_dir)
+    for run_id in reversed(ids[: ids.index(data.run_id)]):
+        artifacts = RunPaths(evals_dir, run_id).artifacts_dir
+        here = [key for key in wanted if (artifacts / key[0] / key[1]).is_dir()]
+        if not here:
+            continue
+        try:
+            run = load_run(evals_dir, run_id)
+        except Exception:  # noqa: S112 -- a half-written or corrupt run dir is skipped, not fatal
+            continue
+        if run.run_mode != data.run_mode:
+            continue
+        for key in here:
+            if run.harness_for(*key) == wanted[key]:
+                found[key] = run
+                del wanted[key]
+    return found
 
 
 def parse_run_spec(spec: str) -> Scope:

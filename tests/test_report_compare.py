@@ -142,3 +142,52 @@ def test_definition_changed_flagged_when_config_differs_same_key():
     r = compare_reports(before, after)
     assert len(r.grader_changes) == 1
     assert r.grader_changes[0].kind == "definition-changed"
+
+
+def test_assertions_with_the_same_key_are_each_compared():
+    """Several patterns in one file, or several calls of one MCP tool."""
+    imports = _assertion("file_contains", {"path": "a.py", "pattern": "import"})
+    classes = _assertion("file_contains", {"path": "a.py", "pattern": "class"})
+    functions = _assertion("file_contains", {"path": "a.py", "pattern": "def"})
+
+    def changes(before, after):
+        r = compare_reports(
+            [_attempt("s", "t", 1, "pass", before)],
+            [_attempt("s", "t", 1, "pass", after)],
+        )
+        return [
+            (
+                g.kind,
+                (g.before_config or {}).get("pattern"),
+                (g.after_config or {}).get("pattern"),
+            )
+            for g in r.grader_changes
+        ]
+
+    assert changes([imports, classes], [classes, imports]) == []
+    assert changes([imports, classes], [imports, functions]) == [
+        ("definition-changed", "class", "def")
+    ]
+    assert changes([imports, classes], [classes]) == [("removed", "import", None)]
+    assert changes([imports], [functions, imports, classes]) == [
+        ("added", None, "def"),
+        ("added", None, "class"),
+    ]
+
+
+def test_an_attempt_that_was_not_graded_says_nothing_of_the_graders():
+    graded = _attempt("s", "t", 2, "pass", [_assertion("judge", "good")])
+    before = [_attempt("s", "t", 1, "pass", [_assertion("judge", "good")]), graded]
+    for verdict in ("timeout", "error"):
+        after = [_attempt("s", "t", 1, verdict), graded]
+        assert compare_reports(before, after).grader_changes == []
+        # Nor when it is the only attempt.
+        assert compare_reports(before, after[:1]).grader_changes == []
+
+
+def test_attempts_in_one_report_only():
+    before = [_attempt("s", "gone", 1, "fail"), _attempt("s", "t", 1, "pass")]
+    after = [_attempt("s", "t", n, "pass") for n in (1, 10, 2)]
+    r = compare_reports(before, after)
+    assert r.only_before == [AttemptKey("s", "gone", 1)]
+    assert r.only_after == [AttemptKey("s", "t", 2), AttemptKey("s", "t", 10)]

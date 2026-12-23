@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .schemas import SkillInvocation, ToolCallBlock, Turn
+from .schemas import SkillInvocation, TextBlock, ToolCallBlock, Turn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -53,6 +53,15 @@ def count_tool_calls(
         for call in iter_tool_calls(trajectory, include_subagents)
         if call.name == name
     )
+
+
+def user_messages(trajectory: list[Turn]) -> list[str]:
+    """The text of every user turn of the main session, the prompt included."""
+    return [
+        "\n".join(b.text for b in turn.content if isinstance(b, TextBlock)).strip()
+        for turn in trajectory
+        if turn.role == "user"
+    ]
 
 
 def record_detected_tool(trajectory: list[Turn], name: str) -> None:

@@ -79,10 +79,7 @@ class Metrics:
     # assertion for context)
     n_tool_rejected: int = 0  # pre-run rejection by the harness —
     # bad arguments, unknown tool, schema
-    # mismatch. Scaffolding today: no
-    # Claude Code detector yet; field is
-    # ready for when a real example
-    # surfaces. Distinct from both
+    # mismatch. Distinct from both
     # `n_tool_errors` (tool's fault) and
     # `n_permission_denied` (policy block).
     raw: dict = field(default_factory=dict)
