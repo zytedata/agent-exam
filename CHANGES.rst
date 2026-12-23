@@ -14,8 +14,9 @@ runs.
 All harnesses
 -------------
 
--   Processes an agent leaves in the background are stopped along with it, and
-    an agent stops if ``agent-exam`` itself dies.
+-   Commands an agent leaves running are stopped along with it, unless they have
+    moved out of the working directory, and an agent stops if ``agent-exam``
+    itself dies.
 
 -   Agents no longer read the standard input of ``agent-exam``, and all of them
     get their prompt through their own, so that long prompts and prompts that
@@ -167,6 +168,9 @@ Codex CLI
 Copilot CLI
 -----------
 
+-   Attempts with MCP servers no longer end in an error because of the servers
+    that come with Copilot CLI, which every run disables.
+
 -   Positive trigger cases fail if another skill fires first.
 
 -   Timeouts keep what the agent did until then, and errors keep their text.
@@ -181,6 +185,20 @@ Copilot CLI
 OpenCode
 --------
 
+-   OpenCode 2 is supported, and needed: with OpenCode 1, ``doctor`` asks to
+    update it.
+
+    OpenCode 2 has renamed some tools, which matters for assertions that name
+    them: ``bash`` is now ``shell``, and ``task`` is now ``subagent``.
+    ``allowed_tools`` and ``permission`` take the old names as well.
+
+-   ``pure``, which is on by default, now keeps all of your own OpenCode setup
+    out of runs, and not only plugins: also :file:`opencode.json`,
+    :file:`AGENTS.md`, and the skills of OpenCode and Claude Code. Set it to
+    ``false`` if evals use a provider that your :file:`opencode.json` defines.
+
+-   ``permission`` can deny any tool with a bare ``deny``.
+
 -   A run whose session cannot be read is an error, instead of one with an empty
     trajectory.
 
@@ -191,8 +209,6 @@ OpenCode
 
 -   Skills used by subagents, as well as nested and resumed subagents, are part
     of the trajectory.
-
--   MCP servers that do not connect are detected with OpenCode 1.17.
 
 0.3.0 (2026-10-20)
 ==================

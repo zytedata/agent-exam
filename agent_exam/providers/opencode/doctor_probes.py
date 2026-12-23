@@ -11,7 +11,7 @@ import sqlite3
 from ...schemas import CheckResult
 from .transcripts import db_path
 
-_REQUIRED_TABLES = {"session", "message", "part"}
+_REQUIRED_TABLES = {"session_message", "session_part"}
 
 
 def check_db_exists() -> CheckResult:

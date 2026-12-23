@@ -481,25 +481,24 @@ name for the harness adapter.
 
     opencode:
       permission:
-        bash:
-          "*": "ask"        # block all bash (auto-rejects under opencode run)
+        shell:
+          "*": "deny"       # block all shell commands
           "gh *": "allow"   # except gh commands
 
 ``permission``
     Per-tool permission rules, injected through ``OPENCODE_CONFIG_CONTENT``.
-    Tool names are lowercase (``bash``, ``edit``, ``read``, …), and each entry
-    is either a bare action or a mapping of pattern to action.
+    Tool names are lowercase (``shell``, ``edit``, ``read``, …), and each entry
+    is either a bare action or a mapping of pattern to action. ``edit`` covers
+    all tools that change files.
 
 Valid actions are ``allow`` (approve), ``ask`` (prompt the user, which
 **auto-rejects under** ``opencode run`` and so is equivalent to blocking the
-tool) and ``deny`` (forbidden, with the model seeing the rule in the error). A
-bare ``"deny"`` on ``bash``, ``edit``, ``write`` or ``read`` can hang OpenCode
-in headless mode and is rejected at load time; use the mapping form instead,
-e.g. ``bash: {"*": "deny"}``.
+call) and ``deny`` (forbidden). A tool with a bare ``"deny"`` is not offered to
+the agent at all.
 
-Without a ``permission`` key the task inherits OpenCode's defaults: most tools
-allow, while ``external_directory`` and ``doom_loop`` ask, and therefore
-auto-reject in headless runs.
+Without a ``permission`` key the task inherits OpenCode's defaults, which allow
+most tools. Access to files outside of the working directory is denied unless
+``external_directory`` is set.
 
 .. _codex-cli-task-block:
 

@@ -83,7 +83,8 @@ class ProviderConfig(_StrictModel):
     # plugins enabled in `~/.claude/settings.json` don't load; doctor's probe
     # check warns if one appears in the loaded skill listing all the same.
     blocked_plugins: list[str] = Field(default_factory=list)
-    # OpenCode-specific: run with --pure by default (disables external plugins).
+    # OpenCode-specific: keep the user's own config, plugins, instructions and
+    # skills out of runs.
     pure: bool = True
     # Codex CLI-specific: extra paths the workspace-write sandbox may write
     # to (`sandbox_workspace_write.writable_roots`). Codex expands `~`.

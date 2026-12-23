@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -293,6 +294,61 @@ def test_the_running_harnesses_can_be_stopped_from_outside(
     stop_running_harnesses(grace)
     thread.join(timeout=10)
     assert ended[0].returncode == returncode
+
+
+_RUNS_A_COMMAND = """
+import subprocess, time
+command = subprocess.Popen(["sleep", "60"], start_new_session=True)
+print(command.pid)
+"""
+
+
+@pytest.mark.parametrize(
+    ("then", "timeout_seconds"), [("", 20), ("time.sleep(60)", 1)], ids=["end", "cut"]
+)
+def test_commands_in_a_session_of_their_own_are_not_left_running(
+    cwd, then, timeout_seconds
+):
+    """That is how the harnesses run them."""
+    elsewhere = subprocess.Popen(["sleep", "60"], cwd=cwd, start_new_session=True)
+    try:
+        run, lines, _ = _run(
+            _RUNS_A_COMMAND + then, cwd, timeout_seconds=timeout_seconds
+        )
+        assert run.timed_out == bool(then)
+        assert _wait_until_dead(int(lines[0]))
+        # It has a parent, as the harness of another attempt in there does.
+        assert elsewhere.poll() is None
+    finally:
+        elsewhere.kill()
+        elsewhere.wait()
+
+
+def test_a_command_is_stopped_with_its_harness_from_outside(cwd):
+    pids: list[int] = []
+    ready = threading.Event()
+
+    def drain(stdout):
+        for line in iter_lines(stdout):
+            pids.append(int(line))
+            ready.set()
+
+    thread = threading.Thread(
+        target=run_cli,
+        args=([sys.executable, "-u", "-c", _RUNS_A_COMMAND + "time.sleep(60)"],),
+        kwargs={
+            "cwd": cwd,
+            "env": dict(os.environ),
+            "state": HarnessState(),
+            "drain_stdout": drain,
+            "timeout_seconds": 30,
+        },
+    )
+    thread.start()
+    assert ready.wait(timeout=10)
+    stop_running_harnesses(0)
+    thread.join(timeout=10)
+    assert _wait_until_dead(pids[0])
 
 
 def test_lines_break_at_lf_alone_and_are_copied_verbatim(cwd):

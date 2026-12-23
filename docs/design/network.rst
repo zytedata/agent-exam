@@ -69,16 +69,14 @@ For Claude Code, use ``allowed_tools``:
 Patterns use Claude Code's own ``--allowed-tools`` syntax: ``Bash(curl*)``,
 ``WebFetch(domain:example.com)``, and so on.
 
-For OpenCode, use ``permission`` with pattern-to-action mappings. ``"ask"``
-auto-rejects under ``opencode run``, so it is the headless equivalent of
-blocking a tool:
+For OpenCode, use ``permission`` with pattern-to-action mappings:
 
 .. code-block:: yaml
 
     opencode:
       permission:
-        bash:
-          "*": "ask"      # block all bash by default
+        shell:
+          "*": "deny"     # block all shell commands by default
           "gh *": "allow" # except the CLI this eval needs
 
 Codex CLI has no per-command allowlist. agent-exam runs ``codex exec``
@@ -119,8 +117,8 @@ the harness actually running is used:
         - "Bash(gh*)"
     opencode:
       permission:
-        bash:
-          "*": "ask"
+        shell:
+          "*": "deny"
           "gh *": "allow"
     codex_cli:
       network_access: true

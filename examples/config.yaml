@@ -65,8 +65,6 @@ providers:
   opencode:
     # OpenCode Go serves the 1017 checkpoint of DeepSeek V4.1 Flash under this
     # id, updated in place: Go has no id pinned to a checkpoint.
-    # `opencode models opencode-go --verbose` names the one it serves, and
-    # `opencode models --refresh` updates a stale cached model list.
     default_model: opencode-go/deepseek-v4.1-flash
     judge_model: opencode-go/deepseek-v4.1-flash
     pure: true

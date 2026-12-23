@@ -35,15 +35,16 @@ if TYPE_CHECKING:
 _POLL_INTERVAL = 0.05
 _DRAIN_TIMEOUT = 5
 
-_running: set[subprocess.Popen] = set()
-"""The harness processes this process is waiting for."""
+_running: dict[subprocess.Popen, Path] = {}
+"""The harness processes this process is waiting for, and where they run."""
 
 
 def stop_running_harnesses(grace: float) -> None:
     """Terminate every harness this process has running, *grace* seconds after
     asking it to exit, for a process that is to exit without unwinding."""
-    for process in list(_running):
+    for process, cwd in list(_running.items()):
         terminate_tree(process, sigterm_timeout=grace)
+        kill_leftovers(process, cwd)
 
 
 @dataclass
@@ -164,7 +165,7 @@ def run_cli(
     is how long a run cut short has to write out its session before it is
     killed.
 
-    Nothing the harness started is left running afterwards. Raises
+    What the harness started and left running in *cwd* is killed. Raises
     :class:`~agent_exam.errors.FrameworkError` if *drain_stdout* failed.
     """
     started = time.monotonic()
@@ -177,8 +178,8 @@ def run_cli(
         env=env,
         start_new_session=True,
     )
-    _running.add(process)
-    stop_watching = kill_if_orphaned(process)
+    _running[process] = cwd
+    stop_watching = kill_if_orphaned(process, cwd)
     failures: list[Exception] = []
     jobs: list[tuple[Callable, tuple]] = [
         (_drain_to_the_end, (process.stdout, drain_stdout, failures)),
@@ -205,8 +206,8 @@ def run_cli(
         stop_watching.set()
         # Also what closes the pipes: a background process of the agent's can
         # hold on to them, and the drain threads would wait for it.
-        kill_leftovers(process)
-        _running.discard(process)
+        kill_leftovers(process, cwd)
+        del _running[process]
     wall_time = time.monotonic() - started
     for thread in threads:
         thread.join(timeout=_DRAIN_TIMEOUT)

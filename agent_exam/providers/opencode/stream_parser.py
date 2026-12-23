@@ -46,17 +46,15 @@ def drain_stream(
         _dispatch(line, state)
 
 
-# How a log line starts, in OpenCode 1.17 and in earlier versions:
+# How a log line starts:
 #   timestamp=2026-12-22T00:00:00.000Z level=INFO run=4f1c message=…
-#   INFO  2026-08-19T08:57:53 +5ms service=mcp …
-_ROUTINE_LOG = re.compile(r"(?:timestamp=\S+ level=)?(?:INFO|DEBUG)\b")
+_ROUTINE_LOG = re.compile(r"timestamp=\S+ level=(?:INFO|DEBUG)\b")
 # Enough of a line to tell whether it is a routine one.
 _LEVEL_KNOWN = re.compile(r"(?!timestamp=).{10}|timestamp=\S+ level=\w+\s", re.DOTALL)
 
-_MCP_LOG = re.compile(r"\bservice=mcp\b.*?\bkey=(\S+)")
-_MCP_CONNECTED = "create() successfully created client"
-_MCP_UNAVAILABLE = re.compile(
-    r'\bmessage="server unavailable" .*?\bkey=(\S+).*?\bstatus=(\w+)'
+_MCP_CONNECTED = re.compile(r'\bmessage="mcp connected" server=(\S+)')
+_MCP_FAILED = re.compile(
+    r'\bmessage="mcp connect failed" server=(\S+) status\.status=(\w+)'
 )
 
 
@@ -103,42 +101,13 @@ def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
 
 
 def _dispatch_log(line: str, state: StreamState) -> None:
-    """Track the MCP connection statuses opencode logs to stderr.
-
-    From 1.17 on, only a server that is not available is mentioned, so every
-    other one counts as connected as soon as there is such a line. Without
-    one there is no telling, and no status is recorded.
-
-    Before that, a server is announced as ``found`` when its config is read, and again
-    once its client exists. Whatever can go wrong in between — a command
-    that is not on `PATH`, a URL that does not answer — leaves it at the
-    first line with no further mention, so ``found`` starts a server off as
-    failed and only the client line clears it. A status never regresses
-    from ``connected`` back to ``failed``, so a stray repeat of the
-    ``found`` line (a second config read racing the first) can't undo an
-    already-successful connection.
-    """
-    match = _MCP_UNAVAILABLE.search(line)
-    if match is not None:
-        if state.mcp_server_status is None:
-            state.mcp_server_status = dict.fromkeys(state.mcp_server_names, "connected")
-        state.mcp_server_status[match[1]] = match[2]
-        return
-    match = _MCP_LOG.search(line)
-    if match is None:
-        return
-    if _MCP_CONNECTED in line:
-        status = "connected"
-    elif line.rstrip().endswith(" found"):
-        status = "failed"
-    else:
-        return
+    """Note whether an MCP server connected, which only the logs tell."""
     if state.mcp_server_status is None:
-        state.mcp_server_status = {}
-    key = match.group(1)
-    if status == "failed" and state.mcp_server_status.get(key) == "connected":
         return
-    state.mcp_server_status[key] = status
+    if match := _MCP_CONNECTED.search(line):
+        state.mcp_server_status[match[1]] = "connected"
+    elif match := _MCP_FAILED.search(line):
+        state.mcp_server_status[match[1]] = match[2]
 
 
 def _dispatch(line: str, state: StreamState) -> None:
@@ -179,7 +148,7 @@ def _object(value: object) -> dict:
 
 def _dispatch_skill_detection(part: dict, state: StreamState) -> None:
     tool = part.get("tool")
-    call_id = part.get("callID", "")
+    call_id = part.get("id", "")
     tool_state = _object(part.get("state"))
     tool_status = tool_state.get("status")
 
@@ -202,7 +171,7 @@ def _dispatch_skill_detection(part: dict, state: StreamState) -> None:
         return
 
     if tool == "skill" and tool_status in ("completed", "error"):
-        skill_name = _object(tool_state.get("input")).get("name")
+        skill_name = _object(tool_state.get("input")).get("id")
         if skill_name:
             state.detected_skill = SkillInvocation(
                 skill_name=skill_name,
