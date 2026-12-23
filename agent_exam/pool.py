@@ -44,7 +44,7 @@ from .mcp import (
     use_token_cache,
 )
 from .providers import get_provider
-from .providers.harness_run import stop_running_harnesses
+from .providers.cli_run import stop_running_harnesses
 from .providers.process_utils import INTERRUPT_GRACE, end_worker
 from .ratelimit import with_retries
 from .schemas import RunResult

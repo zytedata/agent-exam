@@ -10,7 +10,7 @@ from typing import IO, TYPE_CHECKING, NamedTuple
 
 from ...mcp import join_canonical_tool_name, settles_tool_trigger
 from ...schemas import SkillInvocation
-from ..harness_run import HarnessState, iter_lines
+from ..cli_run import HarnessState, iter_lines
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -22,7 +22,7 @@ from ...mcp import probe_connection_check, resolve_servers
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import apply_env_overrides, build_child_env
-from ..harness_run import raw_stream_path, run_harness, timeout_error
+from ..cli_run import raw_stream_path, run_cli, timeout_error
 from .stream_parser import StreamState, drain_stderr, drain_stream
 from .transcripts import build_run_result
 
@@ -160,7 +160,7 @@ class OpenCodeProvider(Provider):
         state.mcp_server_names = tuple(provider_options.get("mcp_server_names") or ())
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
-        run = run_harness(
+        run = run_cli(
             cmd,
             cwd=cwd,
             env=env,

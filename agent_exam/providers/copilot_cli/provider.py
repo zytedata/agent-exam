@@ -10,7 +10,7 @@ from ...errors import FrameworkError, RateLimitError
 from ...mcp import probe_connection_check, stage_mcp_json
 from ..base import Provider
 from ..child_env import build_child_env
-from ..harness_run import raw_stream_path, run_harness, timeout_error
+from ..cli_run import raw_stream_path, run_cli, timeout_error
 from .doctor_probes import personal_mcp_servers
 from .stream_parser import StreamState, drain_stream
 from .transcripts import build_run_result
@@ -103,7 +103,7 @@ class CopilotCliProvider(Provider):
         state = StreamState()
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
-        run = run_harness(
+        run = run_cli(
             cmd,
             cwd=cwd,
             env=env,

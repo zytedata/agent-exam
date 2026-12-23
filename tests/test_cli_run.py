@@ -10,12 +10,12 @@ from functools import partial
 import pytest
 
 from agent_exam.errors import FrameworkError
-from agent_exam.providers import harness_run, process_utils
-from agent_exam.providers.harness_run import (
+from agent_exam.providers import cli_run, process_utils
+from agent_exam.providers.cli_run import (
     HarnessState,
     iter_lines,
     raw_stream_path,
-    run_harness,
+    run_cli,
     stop_running_harnesses,
     timeout_error,
 )
@@ -35,7 +35,7 @@ def _run(source, cwd, state=None, timeout_seconds=20, **kwargs):
             if line == "settled":
                 state.kill_signal.set()
 
-    run = run_harness(
+    run = run_cli(
         [sys.executable, "-u", "-c", source],
         cwd=cwd,
         env=dict(os.environ),
@@ -206,7 +206,7 @@ def interrupt_at():
                     signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
 
         with pytest.raises(KeyboardInterrupt):
-            run_harness(
+            run_cli(
                 [sys.executable, "-u", "-c", source],
                 cwd=cwd,
                 env=dict(os.environ),
@@ -238,7 +238,7 @@ def test_interrupted_harness_can_stop_what_a_group_kill_misses(
 def test_interrupted_harness_that_will_not_exit_is_killed(
     cwd, watching, interrupt_at, monkeypatch
 ):
-    for module in (harness_run, process_utils):
+    for module in (cli_run, process_utils):
         monkeypatch.setattr(module, "INTERRUPT_GRACE", 0.3)
     _, harness = interrupt_at(_WILL_NOT_EXIT, cwd, {"ready"}, watching=watching)
     assert _wait_until_dead(harness)
@@ -248,7 +248,7 @@ def test_interrupted_harness_that_will_not_exit_is_killed(
 def test_second_interrupt_does_not_wait_for_the_harness(
     cwd, watching, interrupt_at, monkeypatch
 ):
-    for module in (harness_run, process_utils):
+    for module in (cli_run, process_utils):
         monkeypatch.setattr(module, "INTERRUPT_GRACE", 25)
     started = time.monotonic()
     _, harness = interrupt_at(
@@ -275,7 +275,7 @@ def test_the_running_harnesses_can_be_stopped_from_outside(
 
     def go():
         ended.append(
-            run_harness(
+            run_cli(
                 [sys.executable, "-u", "-c", source],
                 cwd=cwd,
                 env=dict(os.environ),
@@ -299,7 +299,7 @@ def test_lines_break_at_lf_alone_and_are_copied_verbatim(cwd):
     raw_path = cwd / "raw.jsonl"
     text = '{"a": "x\u2028y\x85z"}\n\n  last'
     lines: list[str] = []
-    run_harness(
+    run_cli(
         [
             sys.executable,
             "-c",
@@ -321,7 +321,7 @@ def test_reader_failure_is_reported_without_blocking_the_harness(cwd):
         raise ValueError("unexpected event")
 
     with pytest.raises(FrameworkError, match="ValueError: unexpected event"):
-        run_harness(
+        run_cli(
             [sys.executable, "-c", "print('x\\n' * 500_000); open('done', 'w')"],
             cwd=cwd,
             env=dict(os.environ),
