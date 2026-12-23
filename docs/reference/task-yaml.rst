@@ -310,7 +310,9 @@ generate for their positive cases.
         tool: search
 
 ``tool`` (required)
-    Tool name, as the MCP server announces it.
+    Tool name, as the MCP server announces it. Any character other than a
+    letter, a digit, ``-`` and ``_`` is taken for ``_``, since some harnesses
+    call ``docs.search`` ``docs_search``.
 
 ``server``
     The ``mcp_servers`` entry serving the tool. Without it, the tool counts on

@@ -16,6 +16,11 @@ Changes
     tool named after its server, such as ``notion-search`` on a server called
     ``notion``, tripped it.
 
+-   MCP tools with a dot or another special character in their name, such as
+    ``docs.search``, can be named the way the server announces them on every
+    harness. Claude Code and OpenCode call that one ``docs_search``, which was
+    the only name that matched there. Both now do.
+
 0.3.0 (2026-10-20)
 ==================
 

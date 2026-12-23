@@ -378,14 +378,31 @@ def mcp_tool_target(tool: str, server: str | None) -> str:
     return join_canonical_tool_name(server or _ANY_SERVER, tool)
 
 
+def _as_offered(tool: str) -> str:
+    return "".join(
+        c if c.isascii() and (c.isalnum() or c in "_-") else "_" for c in tool
+    )
+
+
+def same_tool_name(one: str, other: str) -> bool:
+    """Whether two names, without their server, are of the same tool.
+
+    A server may use characters that models do not accept in the name of a
+    tool, such as the dot in ``docs.search``. Claude Code and OpenCode offer
+    that tool as ``docs_search``, while Copilot CLI reports it as it is.
+    """
+    return _as_offered(one) == _as_offered(other)
+
+
 def is_mcp_tool_target(name: str, target: str) -> bool:
     """Whether a call to *name* is a call to the tool *target* spells."""
     if name == target:
         return True
     if not is_mcp_tool(name):
         return False
+    server, tool = split_canonical_tool_name(name)
     target_server, target_tool = split_canonical_tool_name(target)
-    return target_server is None and split_canonical_tool_name(name)[1] == target_tool
+    return target_server in (None, server) and same_tool_name(tool, target_tool)
 
 
 def settles_tool_trigger(name: str, target: str, negative: bool) -> bool:

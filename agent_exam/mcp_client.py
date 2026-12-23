@@ -13,6 +13,7 @@ it might serve go unchecked.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import queue
@@ -22,8 +23,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from abc import ABC, abstractmethod
 from collections import deque
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import version
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -32,10 +34,7 @@ if TYPE_CHECKING:
 
 PROTOCOL_VERSION = "2025-06-18"
 
-try:
-    _VERSION = version("agent-exam")
-except PackageNotFoundError:  # pragma: no cover - a checkout that isn't installed
-    _VERSION = "0"
+_VERSION = version("agent-exam")
 
 
 class McpClientError(Exception):
@@ -48,9 +47,11 @@ def list_tools(server: dict, *, timeout: float = 20.0) -> list[str]:
     *server* is one resolved ``mcp_servers`` entry, as
     :func:`agent_exam.mcp.resolve_servers` returns it: ``command``, ``args``
     and ``env`` for a stdio server, ``url`` and ``headers`` for an HTTP one,
-    every ``${VAR}`` already expanded. *timeout* bounds each exchange with
-    the server. Raises :class:`McpClientError` when the server cannot be
-    started or reached, does not answer in time, or answers with an error.
+    every ``${VAR}`` already expanded. *timeout* bounds the wait for each
+    answer; over HTTP it can take up to twice as long, if the server sends
+    something else in the meantime. Raises :class:`McpClientError` when the
+    server cannot be started or reached, does not answer in time, or answers
+    with an error.
     """
     if "command" in server:
         session: _Session = _StdioSession(server, timeout)
@@ -80,15 +81,20 @@ def _unwrap(reply: dict, method: str) -> dict:
 
 def _reply_to(parsed: object, wanted_id: int) -> dict | None:
     """The JSON-RPC message in *parsed* (one message, or a batch) answering
-    request *wanted_id*, if it is there."""
+    request *wanted_id*, if it is there. A request of the server's own, such as
+    a ``ping``, can have the same id."""
     messages = parsed if isinstance(parsed, list) else [parsed]
     for message in messages:
-        if isinstance(message, dict) and message.get("id") == wanted_id:
+        if (
+            isinstance(message, dict)
+            and message.get("id") == wanted_id
+            and "method" not in message
+        ):
             return message
     return None
 
 
-class _Session:
+class _Session(ABC):
     """One MCP session: the initialize handshake, then requests.
 
     Transports differ in how a message goes out and how its reply comes
@@ -100,17 +106,21 @@ class _Session:
         self.protocol_version: str | None = None
         self._next_id = 0
 
+    @abstractmethod
     def open(self) -> None:
-        pass
+        """Start the server, or check that it can be asked."""
 
+    @abstractmethod
     def close(self) -> None:
-        pass
+        """End the session, whatever state it is in."""
 
+    @abstractmethod
     def _request(self, method: str, params: dict) -> dict:
-        raise NotImplementedError
+        """The result of calling *method*."""
 
+    @abstractmethod
     def _notify(self, method: str) -> None:
-        raise NotImplementedError
+        """Send a message that gets no answer."""
 
     def _message(self, method: str, params: dict | None, *, with_id: bool) -> dict:
         message: dict = {"jsonrpc": "2.0", "method": method}
@@ -163,16 +173,13 @@ class _StdioSession(_Session):
     def __init__(self, server: dict, timeout: float) -> None:
         super().__init__(timeout)
         self._server = server
-        self._proc: subprocess.Popen[str] | None = None
-        self._stdin: IO[str] | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._stderr: deque[str] = deque(maxlen=20)
-        self._stderr_pump: threading.Thread | None = None
 
     def open(self) -> None:
         command = [self._server["command"], *self._server.get("args", [])]
         try:
-            proc = subprocess.Popen(
+            self._proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -181,15 +188,17 @@ class _StdioSession(_Session):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # The command is often a wrapper, such as npx, and the server a
+                # child of it: a group of their own lets `close` stop both.
+                start_new_session=True,
             )
         except OSError as exc:
             raise McpClientError(f"cannot start {command[0]}: {exc}") from exc
-        self._proc, self._stdin = proc, proc.stdin
         threading.Thread(
-            target=self._pump_stdout, args=(proc.stdout,), daemon=True
+            target=self._pump_stdout, args=(self._proc.stdout,), daemon=True
         ).start()
         self._stderr_pump = threading.Thread(
-            target=self._pump_stderr, args=(proc.stderr,), daemon=True
+            target=self._pump_stderr, args=(self._proc.stderr,), daemon=True
         )
         self._stderr_pump.start()
 
@@ -203,33 +212,28 @@ class _StdioSession(_Session):
             self._stderr.append(line.rstrip("\r\n"))
 
     def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        if self._stdin is not None:
-            with contextlib.suppress(OSError):
-                self._stdin.close()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        # Not at the top: the providers import `mcp`, which imports this module.
+        from .providers.process_utils import terminate_tree
+
+        with contextlib.suppress(OSError):
+            self._proc.stdin.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self._proc.wait(timeout=2)
+        # Also if the command has exited, as what it started may still run.
+        terminate_tree(self._proc, sigterm_timeout=2)
 
     def _exited(self, what: str) -> str:
         # A process that has just died may still have its last words in
         # flight; the pump ends once its stderr closes.
-        if self._stderr_pump is not None:
-            self._stderr_pump.join(timeout=0.5)
+        self._stderr_pump.join(timeout=0.5)
         tail = "\n".join(self._stderr)
         return f"{what}; its stderr ends with:\n{tail}" if tail else what
 
     def _send(self, message: dict) -> None:
-        if self._stdin is None:
-            raise McpClientError("the server was never started")
         try:
-            self._stdin.write(json.dumps(message) + "\n")
-            self._stdin.flush()
-        except (OSError, ValueError) as exc:
+            self._proc.stdin.write(json.dumps(message) + "\n")
+            self._proc.stdin.flush()
+        except OSError as exc:
             raise McpClientError(
                 self._exited(f"the server stopped reading before {message['method']}")
             ) from exc
@@ -269,7 +273,9 @@ class _HttpSession(_Session):
     def __init__(self, server: dict, timeout: float) -> None:
         super().__init__(timeout)
         self._url = server["url"]
-        self._headers = dict(server.get("headers", {}))
+        # A secret that was read from a file often ends in a line break, which
+        # a header cannot have, and `fetch` strips too.
+        self._headers = {k: v.strip() for k, v in server.get("headers", {}).items()}
         self._session_id: str | None = None
 
     def open(self) -> None:
@@ -284,7 +290,7 @@ class _HttpSession(_Session):
             self._url, headers=self._request_headers(), method="DELETE"
         )
         with (
-            contextlib.suppress(urllib.error.URLError, OSError),
+            contextlib.suppress(OSError, http.client.HTTPException),
             urllib.request.urlopen(request, timeout=self.timeout),
         ):
             pass
@@ -293,6 +299,8 @@ class _HttpSession(_Session):
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            # Some servers refuse the one urllib has by default.
+            "User-Agent": f"agent-exam/{_VERSION}",
             **self._headers,
         }
         if self._session_id:
@@ -306,12 +314,12 @@ class _HttpSession(_Session):
 
     def _request(self, method: str, params: dict) -> dict:
         message = self._message(method, params, with_id=True)
-        reply = self._post(message)
-        assert reply is not None
-        return _unwrap(reply, method)
+        return _unwrap(self._post(message), method)
 
-    def _post(self, message: dict) -> dict | None:
+    def _post(self, message: dict) -> dict:
+        """The reply to *message*, which for a notification is empty."""
         method = message["method"]
+        deadline = time.monotonic() + self.timeout
         request = urllib.request.Request(
             self._url,
             data=json.dumps(message).encode("utf-8"),
@@ -324,20 +332,28 @@ class _HttpSession(_Session):
             raise McpClientError(
                 f"{method}: HTTP {exc.code} {exc.reason} from {self._url}"
             ) from exc
-        except (urllib.error.URLError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             reason = getattr(exc, "reason", None) or exc
             raise McpClientError(f"cannot reach {self._url}: {reason}") from exc
+        except ValueError:
+            # The error quotes the header, which may be a credential.
+            raise McpClientError(
+                f"cannot ask {self._url}: the URL or a header has characters "
+                "that cannot be sent"
+            ) from None
         with response:
             session_id = response.headers.get("Mcp-Session-Id")
             if session_id:
                 self._session_id = session_id
             if "id" not in message:
-                return None  # a notification: 202 Accepted, nothing to read
+                return {}  # a notification: 202 Accepted, nothing to read
             try:
                 if "text/event-stream" in response.headers.get("Content-Type", ""):
-                    return self._read_event_stream(response, message["id"], method)
+                    return self._read_event_stream(
+                        response, message["id"], method, deadline
+                    )
                 body = response.read()
-            except OSError as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 raise McpClientError(
                     f"{method}: reading the answer from {self._url} failed: {exc}"
                 ) from exc
@@ -353,12 +369,15 @@ class _HttpSession(_Session):
         return reply
 
     def _read_event_stream(
-        self, response: HTTPResponse, wanted_id: int, method: str
+        self, response: HTTPResponse, wanted_id: int, method: str, deadline: float
     ) -> dict:
         """The reply to *wanted_id* from an SSE *response*, read only as far
         as that reply: a server may keep the stream open afterwards."""
         data: list[str] = []
         for raw in response:
+            # The timeout of the socket starts anew with every keep-alive.
+            if time.monotonic() > deadline:
+                raise McpClientError(f"no answer to {method} within {self.timeout:g}s")
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line:
                 if line.startswith("data:"):

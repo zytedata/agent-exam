@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -12,6 +13,7 @@ from agent_exam.assertions.first_mcp_tool import FirstMcpToolConfig
 from agent_exam.assertions.first_mcp_tool import check as first_mcp_tool
 from agent_exam.config import DEFAULT_TASK_TIMEOUT, load_config
 from agent_exam.errors import UsageError
+from agent_exam.mcp import is_mcp_tool_target, mcp_tool_target
 from agent_exam.providers.claude_code.stream_parser import StreamState, _dispatch
 from agent_exam.providers.dummy import DummyProvider
 from agent_exam.runner import RunRequest, run
@@ -347,6 +349,88 @@ def test_a_bare_target_no_attached_server_serves_fails_with_the_likely_fix(tmp_p
         ),
         "no attached server has a tool named 'serach'; did you mean search?",
     ]
+
+
+@pytest.mark.parametrize("target", ["docs.search", "docs_search"])
+def test_a_tool_with_a_dot_can_be_named_either_way(tmp_path, target):
+    """Some harnesses call it by the one name, and some by the other."""
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(
+        tmp_path, ("t.yaml", f"kind: trigger\nmcp_tool: {target}\npositive: [hi]\n")
+    )
+
+    [check] = _trigger_checks(
+        root, ToolInventory(tools={"files": frozenset({"docs.search"})})
+    )
+
+    assert check.status == "OK"
+    for spelling in ("docs.search", "docs_search"):
+        for server in (None, "files"):
+            assert is_mcp_tool_target(
+                f"mcp__files__{spelling}", mcp_tool_target(target, server)
+            )
+    assert not is_mcp_tool_target(
+        "mcp__files__docs-search", mcp_tool_target(target, None)
+    )
+    assert not is_mcp_tool_target(
+        "mcp__x__docs_search", mcp_tool_target(target, "files")
+    )
+
+
+def test_a_folded_target_is_suggested_by_the_name_the_server_uses(tmp_path):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(
+        tmp_path,
+        ("t.yaml", "kind: trigger\nmcp_tool: files_docs_search\npositive: [hi]\n"),
+    )
+    inventory = ToolInventory(tools={"files": frozenset({"docs.search", "read"})})
+
+    [check] = _trigger_checks(root, inventory)
+
+    assert "did you mean {server: files, tool: docs.search}?" in check.hint
+
+
+def test_a_target_is_reported_once_for_all_cases_of_its_task(tmp_path):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(
+        tmp_path,
+        ("e.yaml", "kind: execute\nprompt: x\nassertions: []\n"),
+        ("t.yaml", "kind: trigger\nmcp_tool: files_qqq\npositive: [hi, hey]\n"),
+    )
+    inventory = ToolInventory(tools={"files": frozenset({"read"})})
+
+    [check] = _trigger_checks(root, inventory)
+
+    assert check.hint == "no attached server has a tool named 'files_qqq'"
+
+
+def test_the_inventory_has_what_each_server_answers(tmp_path, monkeypatch):
+    from agent_exam.mcp import tool_inventory
+
+    monkeypatch.delenv("NO_SUCH_VARIABLE", raising=False)
+    fake = Path(__file__).parent / "fixtures" / "fake_mcp_server.py"
+    root = _mcp_project(tmp_path)
+    servers = {
+        "files": {"command": sys.executable, "args": [str(fake)]},
+        "broken": {"command": sys.executable, "args": [str(fake), "exit"]},
+        "unset": {"url": "http://127.0.0.1:1", "headers": {"X": "${NO_SUCH_VARIABLE}"}},
+        "unused": {"command": "no-such-mcp-server"},
+    }
+    (root / "evals" / "config.yaml").write_text(
+        json.dumps(
+            {"default_harness": "dummy", "skills_dirs": [], "mcp_servers": servers}
+        )
+    )
+
+    inventory = tool_inventory(load_config(root), ["unset", "files", "broken", "files"])
+
+    assert inventory.tools == {"files": {"search", "files_search", "read"}}
+    assert sorted(inventory.errors) == ["broken", "unset"]
+    assert "boom: cannot start" in inventory.errors["broken"]
+    assert "NO_SUCH_VARIABLE" in inventory.errors["unset"]
 
 
 def test_a_pinned_target_its_server_does_not_serve_fails(tmp_path):

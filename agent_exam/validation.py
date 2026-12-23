@@ -28,7 +28,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .errors import UsageError
-from .mcp import canonical_tool_name, canonical_tool_server, split_canonical_tool_name
+from .mcp import (
+    canonical_tool_name,
+    canonical_tool_server,
+    same_tool_name,
+    split_canonical_tool_name,
+)
 from .schemas import CheckResult
 from .tasks import load_suite, load_suite_config
 
@@ -451,9 +456,10 @@ def _folded(tool: str, server: str, served: frozenset[str]) -> tuple[str, str] |
     if canonical == tool:
         return None
     _, remainder = split_canonical_tool_name(canonical)
-    if remainder not in served:
-        return None
-    return f"{{server: {server}, tool: {remainder}}}", remainder
+    for name in sorted(served):
+        if same_tool_name(name, remainder):
+            return f"{{server: {server}, tool: {name}}}", name
+    return None
 
 
 def _missing(
@@ -512,7 +518,7 @@ def check_trigger_tools(
             for name in candidates
             if name in inventory.tools
         }
-        if any(tool in served for served in listed.values()):
+        if any(same_tool_name(tool, s) for served in listed.values() for s in served):
             found += 1
         elif len(listed) < len(candidates):
             unchecked += 1
