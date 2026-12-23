@@ -647,6 +647,20 @@ def test_trigger_tools_are_checked_against_what_the_servers_list(tmp_path, monke
     )
 
 
+def test_a_trigger_tool_without_any_server_fails(tmp_path, monkeypatch):
+    root = _mcp_trigger_project(tmp_path)
+    config = root / "evals" / "config.yaml"
+    config.write_text(
+        config.read_text().replace("mcp_servers:\n  files:\n    command: sh\n", "")
+    )
+
+    code, results = _run(monkeypatch, root)
+
+    assert code == 2
+    [check] = [r for r in results if r.name == "s: trigger tools exist"]
+    assert check.status == "FAIL"
+
+
 def test_a_server_that_cannot_be_asked_is_a_warning_not_a_verdict(
     tmp_path, monkeypatch
 ):

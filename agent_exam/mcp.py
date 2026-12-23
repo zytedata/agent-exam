@@ -272,20 +272,29 @@ def tool_inventory(
     Each is resolved the way the harness gets it — ``${VAR}`` expanded, an
     OAuth token minted — and asked over its own transport. A server that
     cannot be resolved or answered lands in ``errors`` rather than failing
-    the lot: the others' listings are still worth checking against.
+    the lot: the others' listings are still worth checking against. So does one
+    that lists no tools, as it may announce them only later, once it has
+    connected to the servers behind it.
     """
-    # Not at the top, as importing the MCP SDK is slow.
-    from .mcp_client import McpClientError, list_tools
-
     inventory = ToolInventory()
-    for name in sorted(set(names)):
+    names = sorted(set(names))
+    if not names:
+        return inventory
+
+    # Not at the top, as importing the MCP SDK is slow.
+    from .mcp_client import list_tools
+
+    for name in names:
         try:
             (resolved,) = resolve_servers(cfg, [name]).values()
             tools = list_tools(resolved, timeout=timeout)
-        except (UsageError, McpClientError) as exc:
-            inventory.errors[name] = str(exc)
+        except Exception as exc:
+            inventory.errors[name] = str(exc) or type(exc).__name__
             continue
-        inventory.tools[name] = frozenset(tools)
+        if tools:
+            inventory.tools[name] = frozenset(tools)
+        else:
+            inventory.errors[name] = "it lists no tools"
     return inventory
 
 

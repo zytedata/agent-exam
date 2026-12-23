@@ -433,6 +433,94 @@ def test_the_inventory_has_what_each_server_answers(tmp_path, monkeypatch):
     assert "NO_SUCH_VARIABLE" in inventory.errors["unset"]
 
 
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [
+        (lambda server, **kwargs: [], "it lists no tools"),
+        (lambda server, **kwargs: {}["what"], "'what'"),
+    ],
+)
+def test_a_server_without_a_usable_answer_is_not_listed(
+    tmp_path, monkeypatch, answer, error
+):
+    from agent_exam.mcp import ToolInventory, tool_inventory
+
+    monkeypatch.setattr("agent_exam.mcp_client.list_tools", answer)
+
+    inventory = tool_inventory(load_config(_mcp_project(tmp_path)), ["files"])
+
+    assert inventory == ToolInventory(errors={"files": error})
+
+
+_WITH_ENV = (
+    "kind: trigger\nmcp_tool: search\npositive: [hi]\nsetup: {env: {WRITE: 1}}\n"
+)
+
+
+def test_a_target_that_the_env_of_its_task_may_add_is_a_warning(tmp_path):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(
+        tmp_path,
+        ("env.yaml", _WITH_ENV),
+        ("typo.yaml", "kind: trigger\nmcp_tool: serach\npositive: [hi]\n"),
+    )
+
+    checks = _trigger_checks(root, ToolInventory(tools={"files": frozenset({"read"})}))
+
+    assert [(c.status, c.hint) for c in checks] == [
+        ("FAIL", "no attached server has a tool named 'serach'"),
+        (
+            "WARN",
+            (
+                "no attached server has a tool named 'search' "
+                "(unless the task's setup.env adds it)"
+            ),
+        ),
+    ]
+    [check] = _trigger_checks(
+        root, ToolInventory(tools={"files": frozenset({"search", "serach"})})
+    )
+    assert check.status == "OK"
+
+
+def test_the_env_of_a_task_does_not_change_the_tools_of_an_http_server(tmp_path):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(tmp_path, ("env.yaml", _WITH_ENV))
+    config = root / "evals" / "config.yaml"
+    config.write_text(config.read_text().replace("command: sh", "url: http://x/mcp"))
+
+    [check] = _trigger_checks(root, ToolInventory(tools={"files": frozenset({"read"})}))
+
+    assert check.status == "FAIL"
+
+
+@pytest.mark.parametrize("servers", [(), ("files",)])
+def test_a_target_of_a_task_without_servers_fails(tmp_path, servers):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(
+        tmp_path,
+        (
+            "t.yaml",
+            "kind: trigger\nmcp_tool: search\nmcp_servers: []\npositive: [hi]\n",
+        ),
+        servers=servers,
+    )
+    if not servers:
+        (root / "evals" / "config.yaml").write_text(
+            "default_harness: dummy\nskills_dirs: []\n"
+        )
+
+    [check] = _trigger_checks(root, ToolInventory())
+    assert check.status == "FAIL"
+    assert check.hint == "'search' is a tool of an MCP server, and none is attached"
+
+    with pytest.raises(UsageError, match="and none is attached"):
+        run(load_config(root), _dummy_request())
+
+
 def test_a_pinned_target_its_server_does_not_serve_fails(tmp_path):
     from agent_exam.mcp import ToolInventory
 
@@ -561,6 +649,27 @@ def test_a_run_warns_and_goes_on_when_a_server_cannot_be_asked(
     assert (
         "[WARN] mcp tool listing: files: cannot reach it; the trigger tools it may "
         "serve were not checked" in capsys.readouterr().err
+    )
+
+
+def test_a_run_warns_and_goes_on_when_the_env_of_a_task_may_add_its_target(
+    tmp_path, monkeypatch, capsys
+):
+    from agent_exam.mcp import ToolInventory
+
+    root = _mcp_project(tmp_path, ("t.yaml", _WITH_ENV))
+    monkeypatch.setattr(
+        "agent_exam.runner.tool_inventory",
+        lambda cfg, names, **kwargs: ToolInventory(
+            tools={"files": frozenset({"read"})}
+        ),
+    )
+
+    run(load_config(root), _dummy_request())
+
+    assert (
+        "[WARN] s: trigger tools exist: no attached server has a tool named 'search'"
+        in capsys.readouterr().err
     )
 
 

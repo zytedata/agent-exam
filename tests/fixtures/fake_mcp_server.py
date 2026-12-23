@@ -10,7 +10,11 @@ Run as ``python fake_mcp_server.py [mode]``. Modes:
 - ``hang``: read requests, answer none of them.
 - ``error``: a JSON-RPC error to ``tools/list``.
 - ``no-tools``: an answer to ``tools/list`` that has no tools in it.
-- ``env``: one tool, named after the value of ``FAKE_TOOL``.
+- ``env``: a tool for each further argument, with the name and the value of the
+  environment variable that it names.
+- ``strict``: exit on a first request other than ``initialize``.
+- ``modern``: refuse ``initialize``, as a server that only has a version of the
+  protocol without it.
 - ``stay``: goes on running after stdin closes; its pid is in the file that the
   second argument names.
 """
@@ -37,7 +41,7 @@ def main() -> None:
         Path(sys.argv[2]).write_text(str(os.getpid()))
     pages = [TOOLS[:2], TOOLS[2:]] if mode == "pages" else [TOOLS]
     if mode == "env":
-        pages = [[os.environ["FAKE_TOOL"]]]
+        pages = [[f"{name}={os.environ.get(name)}" for name in sys.argv[2:]]]
 
     for line in sys.stdin:
         message = json.loads(line)
@@ -46,8 +50,23 @@ def main() -> None:
         if mode == "hang":
             time.sleep(60)
         method = message["method"]
+        if mode == "strict" and method != "initialize":
+            sys.exit(f"expected initialize, got {method}")
+        if mode == "strict":
+            mode = "ok"
         reply: dict = {"jsonrpc": "2.0", "id": message["id"]}
-        if method == "initialize":
+        if method == "initialize" and mode == "modern":
+            data = {"supported": ["2026-07-28"], "requested": "2025-11-25"}
+            reply["error"] = {"code": -32022, "message": "too old", "data": data}
+        elif method == "server/discover" and mode == "modern":
+            reply["result"] = {
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "ttlMs": 0,
+                "cacheScope": "public",
+            }
+        elif method == "initialize":
             reply["result"] = {
                 "protocolVersion": message["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
@@ -65,6 +84,12 @@ def main() -> None:
                     for name in pages[page]
                 ]
             }
+            if mode == "modern":
+                reply["result"] |= {
+                    "resultType": "complete",
+                    "ttlMs": 0,
+                    "cacheScope": "public",
+                }
             if page + 1 < len(pages):
                 reply["result"]["nextCursor"] = str(page + 1)
         else:

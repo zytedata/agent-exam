@@ -52,12 +52,17 @@ def post(url: str, body: dict, where: str, *, as_json: bool = False) -> dict:
     )
     try:
         with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310
-            return json.loads(response.read())
+            answer = json.loads(response.read())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:500]
         raise UsageError(f"{where}: request to {url} failed: {exc}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError) as exc:
         raise UsageError(f"{where}: request to {url} failed: {exc}") from exc
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        raise UsageError(f"{where}: {url} answered with something other than JSON")
+    return answer
 
 
 def _get_json(url: str) -> dict | None:

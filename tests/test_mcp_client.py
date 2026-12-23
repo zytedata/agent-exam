@@ -79,17 +79,22 @@ def _wait_for(port: int) -> None:
 # --- stdio --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["ok", "pages", "noise"])
+@pytest.mark.parametrize("mode", ["ok", "pages", "noise", "strict", "modern"])
 def test_lists_the_tools_of_a_stdio_server(mode, capfd, caplog):
     assert list_tools(_stdio(mode)) == ["search", "files_search", "read"]
     assert capfd.readouterr() == ("", "")
     assert not caplog.records
 
 
-def test_a_stdio_server_gets_the_whole_environment(monkeypatch):
-    monkeypatch.setenv("FAKE_TOOL", "inherited")
-    assert list_tools(_stdio("env")) == ["inherited"]
-    assert list_tools({**_stdio("env"), "env": {"FAKE_TOOL": "own"}}) == ["own"]
+def test_a_stdio_server_gets_the_environment_that_a_harness_gives_it(monkeypatch):
+    monkeypatch.setenv("INHERITED", "1")
+    monkeypatch.setenv("OVERRIDDEN", "1")
+    monkeypatch.setenv("VIRTUAL_ENV", "/venv-of-agent-exam")
+    server = _stdio("env", "INHERITED", "OVERRIDDEN", "VIRTUAL_ENV")
+
+    tools = list_tools({**server, "env": {"OVERRIDDEN": "2"}})
+
+    assert tools == ["INHERITED=1", "OVERRIDDEN=2", "VIRTUAL_ENV=None"]
 
 
 def test_reports_a_command_that_does_not_exist():
@@ -179,6 +184,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if status == 302:
+            self.send_header("Location", f"{self.path}/elsewhere")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -210,11 +217,9 @@ def test_the_user_agent_can_be_set(http_server):
 
 @pytest.mark.parametrize("type_", ["http", "sse"])
 def test_reports_an_http_error_status(http_server, type_):
-    path = http_server if type_ == "http" else f"{http_server}/sse"
-    status = "401" if type_ == "http" else "501"  # it has no `do_GET`
-    with pytest.raises(McpClientError, match=status) as excinfo:
-        list_tools({"type": type_, "url": path})
-    assert http_server in str(excinfo.value)
+    status = "HTTP 401" if type_ == "http" else "HTTP 501"  # it has no `do_GET`
+    with pytest.raises(McpClientError, match=status):
+        list_tools({"type": type_, "url": http_server})
 
 
 def test_reports_a_server_error(http_server, monkeypatch):
@@ -224,12 +229,32 @@ def test_reports_a_server_error(http_server, monkeypatch):
 
 
 @pytest.mark.parametrize("type_", ["http", "sse"])
-@pytest.mark.parametrize("url", ["http://127.0.0.1:1/mcp", "ftp://127.0.0.1/mcp"])
-def test_reports_a_server_that_cannot_be_reached(type_, url, capfd, caplog):
-    with pytest.raises(McpClientError, match=re.escape(f"cannot ask {url}: ")):
-        list_tools({"type": type_, "url": url}, timeout=5)
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:1", "ftp://127.0.0.1"])
+def test_reports_a_server_that_cannot_be_reached(type_, origin, capfd, caplog):
+    with pytest.raises(McpClientError, match=re.escape(f"cannot ask {origin}: ")):
+        list_tools({"type": type_, "url": f"{origin}/mcp"}, timeout=5)
     assert capfd.readouterr() == ("", "")
     assert not [r for r in caplog.records if r.name.startswith("mcp")]
+
+
+@pytest.mark.parametrize("type_", ["http", "sse"])
+@pytest.mark.parametrize("status", [None, 302, 503])
+def test_errors_leave_out_what_may_be_a_credential_in_the_url(
+    http_server, monkeypatch, type_, status
+):
+    monkeypatch.setattr(_Handler, "status", status)
+    port = http_server.split(":")[2].split("/")[0]
+    url = f"http://me:secret@127.0.0.1:{port}/secret/mcp?key=secret#secret"  # pragma: allowlist secret
+    with pytest.raises(McpClientError) as excinfo:
+        list_tools({"type": type_, "url": url})
+    assert f"cannot ask http://127.0.0.1:{port}: " in str(excinfo.value)
+    assert "secret" not in str(excinfo.value)
+
+
+def test_reports_a_header_name_that_cannot_be_sent():
+    server = {"url": "http://127.0.0.1:1/mcp", "headers": {"X-\u00e9": "a"}}
+    with pytest.raises(McpClientError, match="header X-\u00e9 has characters"):
+        list_tools(server)
 
 
 @pytest.mark.parametrize("value", ["Bearer sec\nret", "Bearer secret\u2026"])

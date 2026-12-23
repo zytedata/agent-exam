@@ -12,18 +12,20 @@ where it is used rather than at the top of another.
 from __future__ import annotations
 
 import logging
-import os
+import re
 import tempfile
 from importlib.metadata import version
 from typing import IO, TYPE_CHECKING
 
 import anyio
 import httpx2
-from mcp import Client, StdioServerParameters
+from mcp import ClientSession, MCPError, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import Implementation
+from mcp.types import CONNECTION_CLOSED, Implementation, PaginatedRequestParams
+
+from .providers.child_env import build_child_env
 
 if TYPE_CHECKING:
     from mcp.client import Transport
@@ -59,8 +61,9 @@ def _list_stdio(server: dict, timeout: float) -> list[str]:
     params = StdioServerParameters(
         command=server["command"],
         args=server.get("args", []),
-        # The SDK passes on only a few variables unless told otherwise.
-        env={**os.environ, **server.get("env", {})},
+        # What the harness starts its servers with. The SDK would pass on only
+        # a few variables.
+        env=build_child_env(server.get("env")),
         encoding_error_handler="replace",
     )
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as stderr:
@@ -96,18 +99,24 @@ def _list_http(server: dict, timeout: float) -> list[str]:
     except Exception as exc:
         # The SDK says that the server returned an error, but not which.
         code = f" (HTTP {status})" if status >= 400 else ""
-        raise McpClientError(f"cannot ask {url}: {_reason(exc)}{code}") from exc
+        reason = _URL.sub(lambda match: _origin(match[0]), _reason(exc))
+        raise McpClientError(f"cannot ask {_origin(url)}: {reason}{code}") from exc
 
 
 async def _ask(transport: Transport, seconds: float) -> list[str]:
     names: list[str] | None = None
     with anyio.move_on_after(seconds):
-        client_info = Implementation(name="agent-exam", version=_VERSION)
-        async with Client(transport, client_info=client_info) as client:
-            page = await client.list_tools()
+        info = Implementation(name="agent-exam", version=_VERSION)
+        async with (
+            transport as (read, write),
+            ClientSession(read, write, client_info=info) as session,
+        ):
+            await _connect(session)
+            page = await session.list_tools()
             found = [tool.name for tool in page.tools]
             while page.next_cursor:
-                page = await client.list_tools(cursor=page.next_cursor)
+                params = PaginatedRequestParams(cursor=page.next_cursor)
+                page = await session.list_tools(params=params)
                 found += [tool.name for tool in page.tools]
             # Set at the end, so that a server that is slow to stop does not
             # cost the answer it gave, nor a slow one passes for complete.
@@ -117,6 +126,26 @@ async def _ask(transport: Transport, seconds: float) -> list[str]:
     return names
 
 
+async def _connect(session: ClientSession) -> None:
+    """Agree with the server on a version of the protocol.
+
+    The high-level client of the SDK starts with ``server/discover``, which only
+    the latest version has. Servers that predate it may exit on a request other
+    than ``initialize``, or leave it unanswered for the 10 seconds that the SDK
+    waits. So this starts with ``initialize``, which servers that no longer
+    support it refuse at once.
+    """
+    try:
+        await session.initialize()
+    except MCPError as exc:
+        if exc.code == CONNECTION_CLOSED:
+            raise
+        try:
+            await session.discover()
+        except MCPError:
+            raise exc from None
+
+
 def _sendable(headers: dict[str, str]) -> dict[str, str]:
     """*headers* without surrounding whitespace, which a secret that was read
     from a file often ends in. The error for a value that cannot be sent leaves
@@ -124,15 +153,27 @@ def _sendable(headers: dict[str, str]) -> dict[str, str]:
     """
     stripped = {name: value.strip() for name, value in headers.items()}
     for name, value in stripped.items():
-        if not (value.isascii() and value.isprintable()):
+        if not (name.isascii() and value.isascii() and value.isprintable()):
             raise McpClientError(f"header {name} has characters that cannot be sent")
     return stripped
+
+
+_URL = re.compile(r"\w+://[^\s'\"]+")
+
+
+def _origin(url: str) -> str:
+    """*url* without the parts that can have a credential in them: the user info,
+    the query and, as some hosted servers have it there, the path."""
+    scheme, _, rest = url.partition("://")
+    return f"{scheme}://{re.split('[/?#]', rest, maxsplit=1)[0].rpartition('@')[2]}"
 
 
 def _reason(exc: BaseException) -> str:
     """What went wrong, from under the exception groups of the SDK's tasks."""
     while isinstance(exc, BaseExceptionGroup):
         exc = exc.exceptions[0]
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
     return str(exc) or type(exc).__name__
 
 

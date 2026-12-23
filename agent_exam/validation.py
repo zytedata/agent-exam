@@ -27,6 +27,7 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .config import McpStdioServer
 from .errors import UsageError
 from .mcp import (
     canonical_tool_name,
@@ -477,7 +478,9 @@ def _missing(
     suggestions.extend(
         s for s in get_close_matches(tool, served_anywhere, n=3) if s not in named
     )
-    if server is None:
+    if not listed:
+        what = f"{tool!r} is a tool of an MCP server, and none is attached"
+    elif server is None:
         what = f"no attached server has a tool named {tool!r}"
     else:
         what = f"{target}: server {server} has no tool {tool!r}"
@@ -499,20 +502,29 @@ def check_trigger_tools(
     every server the task attaches. A server that could not be asked
     (``inventory.errors``) neither confirms nor refutes: the targets it might
     serve are left unchecked, and the caller reports why it went unasked.
+
+    The servers are asked without the ``setup.env`` of the tasks, which the
+    harness, and with it the stdio servers, gets in an attempt. As that may
+    change the tools a server has, a target that such a task misses is a WARN.
     """
     failures: list[str] = []
+    doubts: list[str] = []
     found = unchecked = 0
-    seen: set[tuple[str, tuple[str, ...]]] = set()
+    seen: set[tuple[str, tuple[str, ...], bool]] = set()
     for task in tasks:
         if not task.target_tool:
             continue
         attached = tuple(_attached(cfg, task))
-        # A trigger file fans out into one task per case; check it once.
-        if (task.target_tool, attached) in seen:
-            continue
-        seen.add((task.target_tool, attached))
         server, tool = split_canonical_tool_name(task.target_tool)
         candidates = [server] if server is not None else list(attached)
+        own_env = bool(task.env) and any(
+            isinstance(cfg.mcp_servers.get(name), McpStdioServer) for name in candidates
+        )
+        # A trigger file fans out into one task per case; check it once.
+        key = (task.target_tool, attached, own_env)
+        if key in seen:
+            continue
+        seen.add(key)
         listed = {
             name: inventory.tools[name]
             for name in candidates
@@ -523,19 +535,21 @@ def check_trigger_tools(
         elif len(listed) < len(candidates):
             unchecked += 1
         else:
-            failures.append(_missing(task.target_tool, server, tool, listed))
+            missing = _missing(task.target_tool, server, tool, listed)
+            if own_env:
+                doubts.append(f"{missing} (unless the task's setup.env adds it)")
+            else:
+                failures.append(missing)
 
-    if failures:
-        return [
-            CheckResult(
-                name=f"{suite}: trigger tools exist",
-                status="FAIL",
-                hint="\n  ".join(failures),
-            )
-        ]
-    if not found:
-        return []
+    name = f"{suite}: trigger tools exist"
+    problems = [
+        CheckResult(name=name, status=status, hint="\n  ".join(hints))
+        for status, hints in (("FAIL", failures), ("WARN", doubts))
+        if hints
+    ]
+    if problems or not found:
+        return problems
     hint = f"{found} target(s) found on the attached servers"
     if unchecked:
         hint += f", {unchecked} unchecked (server not listed)"
-    return [CheckResult(name=f"{suite}: trigger tools exist", status="OK", hint=hint)]
+    return [CheckResult(name=name, status="OK", hint=hint)]

@@ -662,10 +662,7 @@ def _lookup_task(tasks: list[Task], suite: str, name: str) -> Task:
 
 
 def _check_trigger_tools(cfg: Config, tasks: list[Task]) -> None:
-    servers = trigger_servers(cfg, tasks)
-    if not servers:
-        return
-    inventory = tool_inventory(cfg, servers)
+    inventory = tool_inventory(cfg, trigger_servers(cfg, tasks))
     for name, error in sorted(inventory.errors.items()):
         _emit_warning(
             CheckResult(
@@ -674,14 +671,17 @@ def _check_trigger_tools(cfg: Config, tasks: list[Task]) -> None:
                 hint=f"{name}: {error}; the trigger tools it may serve were not checked",
             )
         )
-    fails = [
+    checks = [
         check
         for suite in sorted({t.suite for t in tasks})
         for check in check_trigger_tools(
             suite, cfg, [t for t in tasks if t.suite == suite], inventory
         )
-        if check.status == "FAIL"
     ]
+    for check in checks:
+        if check.status == "WARN":
+            _emit_warning(check)
+    fails = [check for check in checks if check.status == "FAIL"]
     if fails:
         raise UsageError(
             "trigger tools the attached mcp_servers do not serve:\n  "

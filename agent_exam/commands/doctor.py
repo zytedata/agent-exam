@@ -220,8 +220,6 @@ def _trigger_tool_checks(cfg: Config, loaded: dict[str, list]) -> list[CheckResu
     servers: set[str] = set()
     for tasks in loaded.values():
         servers |= trigger_servers(cfg, tasks)
-    if not servers:
-        return []
     inventory = tool_inventory(cfg, servers)
     results: list[CheckResult] = []
     if inventory.errors:
