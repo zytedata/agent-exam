@@ -7,6 +7,7 @@ import shutil
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .config import McpOAuth, McpStdioServer
@@ -250,6 +251,53 @@ def stage_mcp_json(run_tmp_root: Path, cfg: Config, servers: list[str] | None) -
     }
 
 
+@dataclass(frozen=True)
+class ToolInventory:
+    """What the servers asked say they serve, for the trigger tool checks.
+
+    ``tools`` maps each server that answered to its tool names; ``errors``
+    maps each one that could not be asked to the reason, so the checks
+    leave the targets it might serve alone and doctor can say why.
+    """
+
+    tools: dict[str, frozenset[str]] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+
+
+def tool_inventory(
+    cfg: Config, names: Iterable[str], *, timeout: float = 30.0
+) -> ToolInventory:
+    """Ask each server in *names* for its tools.
+
+    Each is resolved the way the harness gets it — ``${VAR}`` expanded, an
+    OAuth token minted — and asked over its own transport. A server that
+    cannot be resolved or answered lands in ``errors`` rather than failing
+    the lot: the others' listings are still worth checking against. So does one
+    that lists no tools, as it may announce them only later, once it has
+    connected to the servers behind it.
+    """
+    inventory = ToolInventory()
+    names = sorted(set(names))
+    if not names:
+        return inventory
+
+    # Not at the top, as importing the MCP SDK is slow.
+    from .mcp_client import list_tools
+
+    for name in names:
+        try:
+            (resolved,) = resolve_servers(cfg, [name]).values()
+            tools = list_tools(resolved, timeout=timeout)
+        except Exception as exc:
+            inventory.errors[name] = str(exc) or type(exc).__name__
+            continue
+        if tools:
+            inventory.tools[name] = frozenset(tools)
+        else:
+            inventory.errors[name] = "it lists no tools"
+    return inventory
+
+
 _CANONICAL_PREFIX = "mcp__"
 _SEPARATORS = ("__", "_", "-")
 _ANY_SERVER = "*"
@@ -341,14 +389,31 @@ def mcp_tool_target(tool: str, server: str | None) -> str:
     return join_canonical_tool_name(server or _ANY_SERVER, tool)
 
 
+def _as_offered(tool: str) -> str:
+    return "".join(
+        c if c.isascii() and (c.isalnum() or c in "_-") else "_" for c in tool
+    )
+
+
+def same_tool_name(one: str, other: str) -> bool:
+    """Whether two names, without their server, are of the same tool.
+
+    A server may use characters that models do not accept in the name of a
+    tool, such as the dot in ``docs.search``. Claude Code and OpenCode offer
+    that tool as ``docs_search``, while Copilot CLI reports it as it is.
+    """
+    return _as_offered(one) == _as_offered(other)
+
+
 def is_mcp_tool_target(name: str, target: str) -> bool:
     """Whether a call to *name* is a call to the tool *target* spells."""
     if name == target:
         return True
     if not is_mcp_tool(name):
         return False
+    server, tool = split_canonical_tool_name(name)
     target_server, target_tool = split_canonical_tool_name(target)
-    return target_server is None and split_canonical_tool_name(name)[1] == target_tool
+    return target_server in (None, server) and same_tool_name(tool, target_tool)
 
 
 def settles_tool_trigger(name: str, target: str, negative: bool) -> bool:
