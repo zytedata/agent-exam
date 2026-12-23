@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import IO, TYPE_CHECKING
 
 from ...mcp import server_status_map, settles_tool_trigger
-from ..harness_run import HarnessState, iter_lines
+from ..cli_run import HarnessState, iter_lines
 from .transcripts import request_tool_name, requested_skill
 
 if TYPE_CHECKING:

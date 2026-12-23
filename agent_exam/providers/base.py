@@ -19,7 +19,7 @@ class Provider:
 
     A concrete provider has to set :attr:`name` and :attr:`skills_rel_path`
     and to implement :meth:`invoke`, for which
-    :func:`~agent_exam.providers.harness_run.run_harness` does the process
+    :func:`~agent_exam.providers.cli_run.run_cli` does the process
     handling. Everything else has a default that suits a harness with nothing
     to add there.
     """

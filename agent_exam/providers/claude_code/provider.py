@@ -13,7 +13,7 @@ from ...mcp import canonical_server_prefix, probe_connection_check, stage_mcp_js
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..harness_run import HarnessState, iter_lines, run_harness, timeout_error
+from ..cli_run import HarnessState, iter_lines, run_cli, timeout_error
 from ..skill_staging import check_global_skills_against_staged, discover_skills
 from .doctor_probes import blocked_plugins_in_probe, hermetic_check
 from .session_checks import skill_descriptions_in_session
@@ -138,7 +138,7 @@ class ClaudeCodeProvider(Provider):
         state = StreamState()
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
-        run = run_harness(
+        run = run_cli(
             cmd,
             cwd=cwd,
             env=env,
@@ -212,7 +212,7 @@ class ClaudeCodeProvider(Provider):
 
         with tempfile.TemporaryDirectory(prefix="agent-exam-clean-probe-") as tmp:
             try:
-                run_harness(
+                run_cli(
                     [
                         "claude",
                         "-p",

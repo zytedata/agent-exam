@@ -6,7 +6,7 @@ from typing import IO
 
 from ...mcp import server_status_map, settles_tool_trigger
 from ...schemas import SkillInvocation
-from ..harness_run import HarnessState, iter_lines
+from ..cli_run import HarnessState, iter_lines
 from .skill_detect import detect_from_partial
 
 

@@ -23,7 +23,7 @@ LLM).
 Everything above the adapter — assertions, scoring, reports — works on the
 normalized `RunResult`, so a new harness is an adapter, not a core change.
 Register it in `PROVIDERS` (`providers/__init__.py`), and run its CLI through
-`providers/harness_run.py`, which owns the subprocess: feeding stdin, draining
+`providers/cli_run.py`, which owns the subprocess: feeding stdin, draining
 output, timeouts, cutting trigger runs short, killing leftovers.
 
 An error raised out of an attempt is that attempt's own and is reported as its

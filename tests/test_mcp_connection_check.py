@@ -288,8 +288,8 @@ def test_codex_stderr_tail_captures_bytes_before_a_trailing_newline_arrives():
     import threading
     import time
 
+    from agent_exam.providers.cli_run import drain_stderr
     from agent_exam.providers.codex_cli.stream_parser import StreamState
-    from agent_exam.providers.harness_run import drain_stderr
 
     read_fd, write_fd = os.pipe()
     state = StreamState()

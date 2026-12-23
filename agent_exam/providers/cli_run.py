@@ -1,6 +1,6 @@
 """Running an agent CLI: spawn it, drain its output, wait, clean up.
 
-Every adapter goes through :func:`run_harness`, so that what is easy to get
+Every adapter goes through :func:`run_cli`, so that what is easy to get
 wrong once per harness — a pipe nobody drains, a child reading our own stdin,
 background processes outliving the agent, an interrupt that leaves the agent
 running — is dealt with in one place.
@@ -83,7 +83,7 @@ class HarnessState:
 
 
 @dataclass(frozen=True)
-class HarnessRun:
+class CliRun:
     """How a harness process ended."""
 
     returncode: int
@@ -140,7 +140,7 @@ def drain_stderr(stderr: IO[bytes], state: HarnessState) -> None:
         state.stderr_tail.extend(chunk)
 
 
-def run_harness(
+def run_cli(
     cmd: list[str],
     *,
     cwd: Path,
@@ -152,7 +152,7 @@ def run_harness(
     drain_stderr: Callable[[IO[bytes], HarnessState], None] = drain_stderr,
     poll: Callable[[], None] | None = None,
     cut_grace: float = 1.0,
-) -> HarnessRun:
+) -> CliRun:
     """Run *cmd* in *cwd* to its end, to *timeout_seconds*, or, if *state*
     watches for a trigger, until that settles.
 
@@ -215,7 +215,7 @@ def run_harness(
             f"could not process the output of {cmd[0]}: "
             f"{type(failures[0]).__name__}: {failures[0]}"
         ) from failures[0]
-    return HarnessRun(
+    return CliRun(
         returncode=process.returncode,
         wall_time=wall_time,
         timed_out=timed_out,

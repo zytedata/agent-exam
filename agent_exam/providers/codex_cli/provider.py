@@ -25,8 +25,8 @@ from ...mcp import resolve_servers
 from ...schemas import CheckResult, RunResult
 from ..base import Provider
 from ..child_env import build_child_env
+from ..cli_run import raw_stream_path, run_cli, timeout_error
 from ..credentials import link_into
-from ..harness_run import raw_stream_path, run_harness, timeout_error
 from .hermetic_skills import stage_skills_into
 from .paths import codex_home
 from .stream_parser import (
@@ -153,7 +153,7 @@ class CodexCliProvider(Provider):
         state = StreamState()
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
-        run = run_harness(
+        run = run_cli(
             cmd,
             cwd=cwd,
             env=env,

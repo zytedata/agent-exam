@@ -12,7 +12,7 @@ from ...mcp import render_mcp_json, resolve_servers
 from ...schemas import CheckResult
 from ..base import Provider
 from ..child_env import build_child_env
-from ..harness_run import raw_stream_path, run_harness, timeout_error
+from ..cli_run import raw_stream_path, run_cli, timeout_error
 from .agent_dir import AGENT_DIR_VAR, developer_agent_dir, staged_agent_dir
 from .skill_detect import SKILL_DIRS
 from .stream_parser import StreamState, drain_stream
@@ -94,7 +94,7 @@ class PiProvider(Provider):
             parent=cwd.parent,
         ) as agent_dir:
             env[AGENT_DIR_VAR] = str(agent_dir)
-            run = run_harness(
+            run = run_cli(
                 cmd,
                 cwd=cwd,
                 env=env,
