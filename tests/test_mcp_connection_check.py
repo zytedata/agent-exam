@@ -417,3 +417,12 @@ def test_attempt_is_graded_when_every_server_connected(tmp_path, monkeypatch):
     assert exit_code == 0
     assert [a["verdict"] for a in report["attempts"]] == ["pass"]
     assert attempt["mcp_server_status"] == {"files": "connected"}
+
+
+def test_a_server_the_run_turned_off_is_no_failure():
+    """Copilot CLI reports the ones it comes with, which every run disables."""
+    statuses = {"files": "connected", "github-mcp-server": "disabled"}
+    assert connection_check(statuses, ["files"]).hint == "1 connected at session start"
+    result = connection_check({"files": "disabled"}, ["files"])
+    assert result.status == "FAIL"
+    assert "files (disabled)" in result.hint

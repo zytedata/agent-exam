@@ -12,8 +12,9 @@ runs.
 All harnesses
 -------------
 
--   Processes an agent leaves in the background are stopped along with it, and
-    an agent stops if ``agent-exam`` itself dies.
+-   Commands an agent leaves running are stopped along with it, unless they have
+    moved out of the working directory, and an agent stops if ``agent-exam``
+    itself dies.
 
 -   Agents no longer read the standard input of ``agent-exam``, and all of them
     get their prompt through their own, so that long prompts and prompts that
@@ -160,6 +161,9 @@ Codex CLI
 
 Copilot CLI
 -----------
+
+-   Attempts with MCP servers no longer end in an error because of the servers
+    that come with Copilot CLI, which every run disables.
 
 -   Positive trigger cases fail if another skill fires first.
 

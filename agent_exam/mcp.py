@@ -539,6 +539,9 @@ def connection_check(
     reached it — leaves the agent silently without its tools, which reads
     as a skill failure.
 
+    A disabled server that is not expected is left out: it is one the run
+    turned off, such as the server that comes with Copilot CLI.
+
     *statuses* is ``None`` when the harness announces nothing, which says
     nothing either way.
     """
@@ -548,6 +551,12 @@ def connection_check(
             status="OK",
             hint="harness reports no connection status",
         )
+    expected = set(expected)
+    statuses = {
+        name: status
+        for name, status in statuses.items()
+        if status != "disabled" or name in expected
+    }
     problems = sorted(
         f"{name} ({statuses.get(name) or 'not attached'})"
         for name in {*statuses, *expected}
