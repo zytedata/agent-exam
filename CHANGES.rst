@@ -179,6 +179,20 @@ Copilot CLI
 OpenCode
 --------
 
+-   OpenCode 2 is supported, and needed: with OpenCode 1, ``doctor`` asks to
+    update it.
+
+    OpenCode 2 has renamed some tools, which matters for assertions that name
+    them: ``bash`` is now ``shell``, and ``task`` is now ``subagent``.
+    ``allowed_tools`` and ``permission`` take the old names as well.
+
+-   ``pure``, which is on by default, now keeps all of your own OpenCode setup
+    out of runs, and not only plugins: also :file:`opencode.json`,
+    :file:`AGENTS.md`, and the skills of OpenCode and Claude Code. Set it to
+    ``false`` if evals use a provider that your :file:`opencode.json` defines.
+
+-   ``permission`` can deny any tool with a bare ``deny``.
+
 -   A run whose session cannot be read is an error, instead of one with an empty
     trajectory.
 
@@ -189,8 +203,6 @@ OpenCode
 
 -   Skills used by subagents, as well as nested and resumed subagents, are part
     of the trajectory.
-
--   MCP servers that do not connect are detected with OpenCode 1.17.
 
 0.3.0 (2026-10-20)
 ==================

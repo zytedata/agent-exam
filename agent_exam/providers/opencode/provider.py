@@ -27,24 +27,27 @@ from .stream_parser import StreamState, drain_stderr, drain_stream
 from .transcripts import build_run_result
 
 _RATE_LIMIT_STATUSES = frozenset({429, 529})
-_RATE_LIMITED_RE = re.compile(
-    r"rate limit|too many requests|rate increased too quickly", re.IGNORECASE
-)
 # A plan or a budget that is used up: another try soon after gets no further.
-_PLAN_EXHAUSTED_RE = re.compile(
-    r"quota exceeded\. check your plan|insufficient_quota|upgrade to plus"
-    r"|FreeUsageLimitError|GoUsageLimitError",
-    re.IGNORECASE,
+_PLAN_EXHAUSTED = frozenset(
+    {
+        "provider.quota",
+        "provider.free-limit",
+        "provider.budget-limit",
+        "provider.model-budget-limit",
+        "provider.go-active",
+        "provider.go-limit",
+        "provider.chatgpt-limit",
+        "provider.chatgpt-workspace-limit",
+    }
 )
+_MIN_VERSION = 2
 
 
 class OpenCodeTaskConfig(_StrictModel):
     """The `opencode:` block on a task YAML.
 
     `permission` is `{tool: action}` or `{tool: {pattern: action}}` —
-    actions are "allow" | "ask" | "deny". A bare `"deny"` on certain
-    tools (bash, edit, write, read) can hang opencode in headless mode;
-    use the object form (`{"bash": {"*": "deny"}}`) instead.
+    actions are "allow" | "ask" | "deny".
     """
 
     permission: dict[str, str | dict[str, str]] | None = None
@@ -60,13 +63,6 @@ class OpenCodeTaskConfig(_StrictModel):
                     raise ValueError(
                         f"{tool_name}: invalid action {rules!r} "
                         f"(expected one of {sorted(_VALID_PERMISSION_ACTIONS)})"
-                    )
-                if rules == "deny" and tool_name in _BARE_DENY_HANG_TOOLS:
-                    raise ValueError(
-                        f'{tool_name}: bare string "deny" on '
-                        f"{tool_name} may cause opencode to hang in "
-                        f"headless mode; use object syntax instead, e.g. "
-                        f'{{"{tool_name}": {{"*": "deny"}}}}'
                     )
             elif isinstance(rules, dict):
                 for pattern, action in rules.items():
@@ -115,20 +111,19 @@ class OpenCodeProvider(Provider):
         stop_on_first_trigger: bool,
         timeout_seconds: int,
     ) -> RunResult:
-        cmd = ["opencode", "run", "--format", "json"]
-        pure = provider_options.get("pure", True)
-        if pure:
-            cmd.append("--pure")
+        # Without a server of its own, a run goes to the one that OpenCode keeps
+        # in the background, which has the config and the environment of
+        # whatever started that.
+        cmd = ["opencode", "run", "--standalone", "--format", "json"]
         if model and model != "opencode":
             cmd.extend(["--model", model])
         agent = provider_options.get("agent")
         if agent:
             cmd.extend(["--agent", agent])
-        cmd.extend(["--dir", str(cwd.resolve())])
         if provider_options.get("mcp_config"):
             # Whether each server connected is logged and nothing else
             # reports it — not the JSON stream, not the exit code.
-            cmd.extend(["--print-logs", "--log-level", "INFO"])
+            cmd.extend(["--print-logs", "--log-level", "info"])
         cmd.extend(provider_options.get("extra_args") or [])
 
         env = build_child_env()
@@ -141,23 +136,24 @@ class OpenCodeProvider(Provider):
         if permission_config:
             config["permission"] = permission_config
         if provider_options.get("mcp_config"):
-            config["mcp"] = provider_options["mcp_config"]
+            config["mcp"] = {"servers": provider_options["mcp_config"]}
         if config:
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-        if provider_options.get("xdg_config_home"):
-            # OpenCode merges the developer's own ~/.config/opencode/opencode.json
-            # into OPENCODE_CONFIG_CONTENT rather than being replaced by it, so
-            # keeping the run hermetic means pointing it at an empty config dir.
-            env["XDG_CONFIG_HOME"] = str(provider_options["xdg_config_home"])
+        cwd = cwd.resolve()
+        raw_path = raw_stream_path(cwd)
+        if provider_options.get("pure", True):
+            # The agent is told where its instructions are from.
+            config_dir = cwd.parent / f"{uuid.uuid4().hex[:12]}.opencode"
+            env.update(_without_personal_config(config_dir))
         # Overrides last, so a task can still replace anything set above.
         apply_env_overrides(env, provider_options.get("env_overrides"))
 
-        cwd = cwd.resolve()
-        raw_path = raw_stream_path(cwd)
         state = StreamState(provider=self)
         # Needed whether or not the run is cut short: the trajectory is
         # named after these too, not just the kill decision.
         state.mcp_server_names = tuple(provider_options.get("mcp_server_names") or ())
+        if state.mcp_server_names:
+            state.mcp_server_status = {}
         if stop_on_first_trigger:
             state.watch_for_trigger(provider_options)
         run = run_cli(
@@ -168,13 +164,7 @@ class OpenCodeProvider(Provider):
             drain_stdout=partial(drain_stream, state=state, raw_path=raw_path),
             drain_stderr=drain_stderr,
             timeout_seconds=timeout_seconds,
-            # Given as an argument, a prompt with a space in it reaches the
-            # model in quotes.
             prompt=prompt,
-            # OpenCode defers shutdown until the current inference step
-            # finishes (~2s), then runs tool calls in the extra step. The
-            # default grace of 1s lets the DB flush before SIGKILL but stops
-            # before the next tool executes.
         )
 
         def load() -> RunResult:
@@ -206,52 +196,46 @@ class OpenCodeProvider(Provider):
         return load()
 
     def stage_mcp_config(self, run_tmp_root: Path, cfg, servers=None) -> dict:
-        """Translate the servers into OpenCode's own `mcp` config block,
+        """Translate the servers into the `mcp.servers` of OpenCode's config,
         which ships to the child through `OPENCODE_CONFIG_CONTENT`.
         """
         mcp: dict[str, dict] = {}
         for name, server in resolve_servers(cfg, servers).items():
+            entry: dict[str, Any]
             if "url" in server:
-                entry = {"type": "remote", "url": server["url"], "enabled": True}
+                entry = {"type": "remote", "url": server["url"]}
                 if server.get("headers"):
                     entry["headers"] = server["headers"]
             else:
                 entry = {
                     "type": "local",
                     "command": [server["command"], *server.get("args", [])],
-                    "enabled": True,
                 }
                 if server.get("env"):
                     entry["environment"] = server["env"]
+            # By default, the agent does not get these tools as such: it writes
+            # code that calls them, and all calls are of a tool named `execute`.
+            entry["codemode"] = False
             mcp[name] = entry
         if not mcp:
             return {}
-        # OpenCode always merges ~/.config/opencode/opencode.json into the
-        # env-supplied config rather than being replaced by it, so a
-        # developer's own MCP servers would otherwise leak into every run.
-        # An isolated, empty XDG_CONFIG_HOME (see `invoke`) keeps it
-        # out — rendered next to the attempt cwd, not inside it, like the
-        # MCP config itself.
-        xdg_config_home = run_tmp_root / f"{uuid.uuid4().hex[:12]}.opencode-config"
-        xdg_config_home.mkdir(parents=True, exist_ok=True)
-        return {
-            "mcp_config": mcp,
-            "mcp_server_names": sorted(mcp),
-            "xdg_config_home": xdg_config_home,
-        }
+        return {"mcp_config": mcp, "mcp_server_names": sorted(mcp)}
 
-    def get_global_skills(self) -> list[str]:
+    def get_global_skills(self, pure: bool = False) -> list[str]:
         """The skills OpenCode loads from outside the project: those in its
-        own config directories, and those it shares with other harnesses."""
+        own config directory and those it shares with other harnesses, unless
+        *pure* keeps them out."""
         from ..skill_staging import discover_skills
 
         home = Path.home()
-        config_home = os.environ.get("XDG_CONFIG_HOME") or home / ".config"
-        config_dirs = [Path(config_home, "opencode"), home / ".opencode"]
-        if os.environ.get("OPENCODE_CONFIG_DIR"):
-            config_dirs.append(Path(os.environ["OPENCODE_CONFIG_DIR"]))
-        paths = [path / name for path in config_dirs for name in ("skill", "skills")]
-        paths += [home / ".claude" / "skills", home / ".agents" / "skills"]
+        paths = [home / ".agents" / "skills"]
+        if not pure:
+            config_home = os.environ.get("XDG_CONFIG_HOME") or home / ".config"
+            config_dir = Path(
+                os.environ.get("OPENCODE_CONFIG_DIR") or Path(config_home, "opencode")
+            )
+            paths += [config_dir / "skill", config_dir / "skills"]
+            paths.append(home / ".claude" / "skills")
         return [name for path in paths for name, _ in discover_skills([path])]
 
     def preflight(self, cfg=None) -> list[CheckResult]:
@@ -278,9 +262,17 @@ class OpenCodeProvider(Provider):
                     hint=f"`opencode --version` exited {out.returncode}",
                 )
             ]
-        results.append(
-            CheckResult(name="opencode binary", status="OK", hint=out.stdout.strip())
-        )
+        version = out.stdout.strip()
+        major = re.search(r"\d+", version)
+        if major and int(major[0]) < _MIN_VERSION:
+            return [
+                CheckResult(
+                    name="opencode binary",
+                    status="FAIL",
+                    hint=f"{version} is too old: update it to {_MIN_VERSION}.0 or later",
+                )
+            ]
+        results.append(CheckResult(name="opencode binary", status="OK", hint=version))
         from ..skill_staging import check_global_skills_against_staged
         from .doctor_probes import check_db_exists, check_db_schema
 
@@ -288,7 +280,9 @@ class OpenCodeProvider(Provider):
         results.append(check_db_schema())
         results.append(
             check_global_skills_against_staged(
-                self.get_global_skills(),
+                self.get_global_skills(
+                    pure=cfg is None or cfg.provider(self.name).pure
+                ),
                 cfg,
                 self.name,
                 check_name="global opencode skills",
@@ -307,36 +301,40 @@ class OpenCodeProvider(Provider):
         return []
 
 
-# Bare-string "deny" on these tools may cause opencode to hang in headless
-# mode (a known opencode bug). Object syntax {"*": "deny"} is safe.
-_BARE_DENY_HANG_TOOLS = frozenset({"bash", "edit", "write", "read"})
+def _without_personal_config(config_dir: Path) -> dict[str, str]:
+    """The environment that keeps what the user has set up for OpenCode out of
+    a run: their config, plugins, instructions and skills.
+
+    *config_dir* is made, to be the config directory instead of theirs.
+    OpenCode has no way to leave out the skills in `~/.agents`.
+    """
+    config_dir.mkdir()
+    # Without one, OpenCode takes `~/.claude/CLAUDE.md`.
+    (config_dir / "AGENTS.md").touch()
+    return {
+        "OPENCODE_CONFIG_DIR": str(config_dir),
+        "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
+    }
 
 
 def _error_text(error: dict) -> str:
-    data = error.get("data")
-    message = data.get("message") if isinstance(data, dict) else None
-    return f"{error.get('name')}: {message}" if message else json.dumps(error)
+    if error.get("message"):
+        return f"{error.get('type')}: {error['message']}"
+    return json.dumps(error)
 
 
 def _failure(message: str, errors: list[dict]) -> AgentExamError:
     """The error that a run OpenCode gave up on with *errors* is."""
-    if _PLAN_EXHAUSTED_RE.search(json.dumps(errors)):
+    if any(error.get("type") in _PLAN_EXHAUSTED for error in errors):
         return RateLimitExhausted(message)
     for error in errors:
-        data = error.get("data")
-        if isinstance(data, dict) and (
-            data.get("statusCode") in _RATE_LIMIT_STATUSES
-            or _RATE_LIMITED_RE.search(str(data.get("message")))
+        if (
+            error.get("type") == "provider.rate-limit"
+            or error.get("status") in _RATE_LIMIT_STATUSES
         ):
-            return RateLimitError(message, _retry_after(data))
+            wait = error.get("retryAfterMs")
+            return RateLimitError(message, None if wait is None else wait / 1000)
     return FrameworkError(message)
-
-
-def _retry_after(data: dict) -> float | None:
-    try:
-        return float(data["responseHeaders"]["retry-after"])
-    except (KeyError, TypeError, ValueError):
-        return None
 
 
 def build_permission_config(

@@ -79,105 +79,47 @@ def test_copilot_stream_records_server_statuses():
     assert result.mcp_server_status == {"files": "connected", "remote": "failed"}
 
 
-# Recorded from `opencode run --print-logs --log-level INFO` over four
-# servers: one of each transport that came up, and one of each that did not.
+# Recorded from `opencode run --standalone --print-logs --log-level info`, with
+# the paths and the ids shortened.
 _OPENCODE_LOGS = """\
-INFO  2026-08-19T08:57:53 +5ms service=mcp key=files type=local found
-INFO  2026-08-19T08:57:53 +5ms service=mcp key=dead type=local found
-INFO  2026-08-19T09:05:57 +6ms service=mcp key=remote type=remote found
-INFO  2026-08-19T09:05:57 +18ms service=mcp key=unreachable type=remote found
-ERROR 2026-08-19T08:57:53 +5ms service=mcp key=dead command=["nope"] \
-error=Executable not found in $PATH: "nope" local mcp startup failed
-INFO  2026-08-19T08:57:55 +1652ms service=mcp key=files mcp stderr: Starting \
-default (STDIO) server...
-INFO  2026-08-19T09:05:58 +387ms service=mcp key=remote \
-transport=StreamableHTTP connected
-INFO  2026-08-19T08:57:55 +74ms service=mcp key=files toolCount=13 create() \
-successfully created client
-INFO  2026-08-19T09:05:58 +129ms service=mcp key=remote toolCount=13 create() \
-successfully created client
-INFO  2026-08-19T08:59:41 +316ms service=file init
+timestamp=2026-12-23T08:58:16.365Z level=INFO run=4c0dfcf5 message="cli starting" \
+version=2.6.7 channel=latest local=false role=cli
+timestamp=2026-12-23T08:58:16.937Z level=WARN run=4c0dfcf5 \
+message="mcp connect failed" server=dead status.status=failed \
+status.error="NotFound: ChildProcess.spawn (no-such-command )" http.span=434 \
+role=server server=dead directory=/work connectionID=e7832738
+timestamp=2026-12-23T08:58:17.075Z level=INFO run=4c0dfcf5 message="mcp connected" \
+server=files tools=2 http.span=572 role=server server=files directory=/work \
+connectionID=f1c53fcd
 """
 
 
-def _opencode_drain(logs: str):
+def _opencode_drain(logs: str, statuses: dict[str, str] | None):
     from agent_exam.providers.dummy import DummyProvider
     from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
 
     state = StreamState(provider=DummyProvider())
+    state.mcp_server_status = statuses
     drain_stderr(io.BytesIO(logs.encode()), state)
     return state
 
 
 def test_opencode_logs_record_server_statuses():
-    """A local server that fails says so; a remote one that fails is never
-    mentioned again, so `found` has to start every server off as failed."""
-    state = _opencode_drain(_OPENCODE_LOGS)
-
-    assert state.mcp_server_status == {
-        "files": "connected",
-        "remote": "connected",
-        "dead": "failed",
-        "unreachable": "failed",
-    }
+    state = _opencode_drain(_OPENCODE_LOGS, {})
+    assert state.mcp_server_status == {"files": "connected", "dead": "failed"}
 
 
 def test_opencode_keeps_routine_logging_out_of_the_stderr_tail():
-    state = _opencode_drain(_OPENCODE_LOGS + "opencode: something broke\n")
+    state = _opencode_drain(_OPENCODE_LOGS + "opencode: something broke\n", {})
     tail = bytes(state.stderr_tail).decode()
 
     assert "something broke" in tail
-    assert "local mcp startup failed" in tail
-    assert "service=file init" not in tail
-
-
-def test_opencode_records_nothing_without_mcp_logs():
-    """`--print-logs` is only passed when servers are attached, so a run
-    without them says nothing either way."""
-    assert _opencode_drain("INFO  service=file init\n").mcp_server_status is None
-
-
-def test_opencode_connected_status_does_not_regress_on_a_stray_found_line():
-    """A repeat `found` line for an already-connected server (e.g. a second
-    config read racing the first) must not flip it back to failed."""
-    logs = (
-        "INFO  2026-08-19T08:57:53 +5ms service=mcp key=files type=local found\n"
-        "INFO  2026-08-19T08:57:55 +74ms service=mcp key=files toolCount=13 "
-        "create() successfully created client\n"
-        "INFO  2026-08-19T08:57:56 +1ms service=mcp key=files type=local found\n"
-    )
-    state = _opencode_drain(logs)
-
-    assert state.mcp_server_status == {"files": "connected"}
-
-
-_OPENCODE_1_17_LOGS = """\
-timestamp=2026-12-22T10:00:00.000Z level=INFO run=4f1c message=init key=files
-timestamp=2026-12-22T10:00:01.000Z level=WARN run=4f1c message="server unavailable" \
-key=dead type=local status=failed
-timestamp=2026-12-22T10:00:01.000Z level=WARN run=4f1c message="server unavailable" \
-key=private type=remote status=needs_auth
-timestamp=2026-12-22T10:00:09.000Z level=WARN run=4f1c message="MCP connection closed" \
-server=files
-"""
-
-
-def test_opencode_1_17_logs_name_the_servers_that_are_unavailable():
-    from agent_exam.providers.dummy import DummyProvider
-    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
-
-    state = StreamState(provider=DummyProvider())
-    state.mcp_server_names = ("files", "dead", "private")
-    drain_stderr(io.BytesIO(_OPENCODE_1_17_LOGS.encode()), state)
-
-    assert state.mcp_server_status == {
-        "files": "connected",
-        "dead": "failed",
-        "private": "needs_auth",
-    }
-    tail = bytes(state.stderr_tail).decode()
+    assert "mcp connect failed" in tail
     assert "level=INFO" not in tail
-    assert tail.count("level=WARN") == 3
+
+
+def test_opencode_records_no_statuses_of_a_run_without_servers():
+    assert _opencode_drain(_OPENCODE_LOGS, None).mcp_server_status is None
 
 
 @pytest.mark.parametrize(
@@ -189,7 +131,7 @@ def test_opencode_1_17_logs_name_the_servers_that_are_unavailable():
         (b"timestamp=2026-12-22T10:00:00.000Z level=WARN run=1", True),
     ],
 )
-def test_opencode_1_17_partial_line_waits_for_its_level(written, in_tail):
+def test_opencode_partial_line_waits_for_its_level(written, in_tail):
     from agent_exam.providers.dummy import DummyProvider
     from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
 
@@ -251,31 +193,6 @@ def test_opencode_stderr_tail_captures_bytes_before_a_trailing_newline_arrives()
             bytes(state.stderr_tail)
             == b"opencode: stalled waiting on a dead mcp server"
         )
-    finally:
-        os.close(write_fd)
-        thread.join(timeout=2.0)
-
-
-def test_opencode_stderr_tail_withholds_a_partial_routine_prefix():
-    """A partial line that could still turn out to be `INFO `/`DEBUG ` is not
-    flushed until enough of it has arrived to rule that out."""
-    import os
-    import threading
-    import time
-
-    from agent_exam.providers.dummy import DummyProvider
-    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
-
-    read_fd, write_fd = os.pipe()
-    state = StreamState(provider=DummyProvider())
-    thread = threading.Thread(
-        target=drain_stderr, args=(os.fdopen(read_fd, "rb"), state)
-    )
-    thread.start()
-    try:
-        os.write(write_fd, b"INFO")
-        time.sleep(0.1)
-        assert not state.stderr_tail
     finally:
         os.close(write_fd)
         thread.join(timeout=2.0)

@@ -4,13 +4,15 @@ import contextlib
 import json
 import os
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from ...errors import FrameworkError
 from ...mcp import canonicalize_tool_names
 from ...schemas import (
+    ContentBlock,
     Metrics,
     RunResult,
     SkillInvocation,
@@ -31,11 +33,6 @@ if TYPE_CHECKING:
 
     from ..base import Provider
     from .stream_parser import StreamState
-
-_PERMISSION_DENIED_PATTERNS = (
-    "the user rejected permission",
-    "the user has specified a rule which prevents",
-)
 
 
 def db_path(env: Mapping[str, str] = os.environ) -> Path:
@@ -58,10 +55,10 @@ def build_run_result(
     env: Mapping[str, str] = os.environ,
     interrupted: bool = False,
 ) -> RunResult:
-    """Build a RunResult from the opencode SQLite DB for the session.
+    """Build a RunResult from what OpenCode's database has on the session.
 
-    The DB is the authoritative source: it includes reasoning events
-    (never emitted to stdout) and is more complete for timed-out runs.
+    The database has more than the events on stdout do: the reasoning, the
+    turns of subagents, and what a run that was cut short was at.
 
     *env* is what OpenCode was run under. An *interrupted* run, one that was
     killed, may not have got to writing its session: what is missing is then
@@ -69,250 +66,233 @@ def build_run_result(
     """
     db = db_path(env)
 
-    def load(session_id: str, assistant_only: bool = False) -> list[dict]:
+    def load(session_id: str) -> _Session:
         try:
-            return _load_session_events(db, session_id, assistant_only)
+            return _parse_session(_load_messages(db, session_id))
         except sqlite3.Error as exc:
             if interrupted:
-                return []
+                return _Session()
             raise FrameworkError(
                 f"cannot read the opencode database at {db}: {exc}"
             ) from exc
 
-    events = load(state.session_id, assistant_only=True) if state.session_id else []
-    if state.session_id and not events and not interrupted:
+    session = load(state.session_id) if state.session_id else _Session()
+    trajectory = session.turns
+    if (
+        state.session_id
+        and not interrupted
+        and not any(turn.role == "assistant" for turn in trajectory)
+    ):
+        # Graded as it is, it would satisfy every assertion that something did
+        # not happen.
         raise FrameworkError(
-            f"the opencode database at {db} has nothing on session {state.session_id}"
+            f"the opencode database at {db} has no response in session "
+            f"{state.session_id}"
         )
-    trajectory, subagent_session_map = _build_trajectory(
-        events, user_prompt=user_prompt
-    )
+    if user_prompt:
+        # As it was given, also if the session has not got to it.
+        if trajectory and trajectory[0].role == "user":
+            del trajectory[0]
+        trajectory.insert(
+            0, Turn(role="user", content=[TextBlock(text=user_prompt)], started_at=0.0)
+        )
     if stream_detected_tool is not None:
         record_detected_tool(trajectory, stream_detected_tool)
-    subagent_events = _attach_subagents(
-        trajectory, subagent_session_map, load, seen={state.session_id}
-    )
+    usage = session.usage + _attach_subagents(session, load, seen={state.session_id})
     # OpenCode reports an MCP call as one `<server>_<tool>` string and
     # nothing else, so the server has to be matched back out of it. After
     # the subagent turns are in, so their calls are named the same way.
     canonicalize_tool_names(trajectory, state.mcp_server_names)
     _record_skill_invocations(trajectory, stream_detected_skill, state.provider)
-    metrics = _build_metrics(
-        wall_time_seconds,
-        trajectory,
-        _aggregate_session_metrics(events + subagent_events),
-    )
-    actual_model = next(
-        (t.model for t in trajectory if t.role == "assistant" and t.model),
-        None,
-    )
     return RunResult(
         trajectory=trajectory,
-        metrics=metrics,
+        metrics=_build_metrics(wall_time_seconds, trajectory, usage),
         raw_transcript_path=raw_transcript_path,
-        model=actual_model,
+        model=next(
+            (t.model for t in trajectory if t.role == "assistant" and t.model), None
+        ),
         mcp_server_status=state.mcp_server_status,
     )
 
 
-def _build_trajectory(
-    events: list[dict], user_prompt: str | None = None
-) -> tuple[list[Turn], dict[str, str]]:
-    """Group events into Turns by messageID.
+@dataclass
+class _Usage:
+    """What a request to the model took: nothing that is known, if it was cut
+    short."""
 
-    Returns (turns, subagent_session_map) where subagent_session_map
-    maps task tool callID → subagent sessionID from metadata.
-    """
-    current_assistant: _AssistantTurnBuilder | None = None
-    turns: list[Turn] = []
-    subagent_session_map: dict[str, str] = {}
+    tokens: Tokens
+    cache_write: int
+    reasoning: int
+    cost: float | None
 
-    def close_assistant_turn() -> None:
-        nonlocal current_assistant
-        turn = current_assistant.build() if current_assistant is not None else None
-        if turn is not None:
-            turns.append(turn)
-        current_assistant = None
-
-    for event in events:
-        event_type = event.get("type")
-        part = event.get("part") or {}
-        message_id = part.get("messageID", "")
-
-        if event_type == "step_start":
-            if message_id and (
-                current_assistant is None or current_assistant.message_id != message_id
-            ):
-                close_assistant_turn()
-                current_assistant = _AssistantTurnBuilder(message_id)
-                ts = event.get("timestamp")
-                if isinstance(ts, (int, float)):
-                    current_assistant.set_started_at(ts / 1000.0)
-                model = part.get("model", "")
-                if model:
-                    current_assistant.set_model(model)
-
-        elif event_type == "text":
-            text = part.get("text", "")
-            if part.get("role") == "user":
-                close_assistant_turn()
-                turns.append(
-                    Turn(
-                        role="user",
-                        content=[TextBlock(text=text)],
-                        started_at=event["timestamp"] / 1000.0,
-                    )
-                )
-            elif current_assistant is not None:
-                current_assistant.add_text(text)
-
-        elif event_type == "reasoning":
-            text = part.get("text") or part.get("part", {}).get("text", "")
-            if current_assistant is not None and text:
-                current_assistant.add_thinking(text)
-
-        elif event_type == "tool_use":
-            block, sa_session_id = _tool_call_from_event(part)
-            if block is not None and current_assistant is not None:
-                current_assistant.add_tool_call(block)
-            if sa_session_id and block is not None:
-                subagent_session_map[block.tool_use_id] = sa_session_id
-
-        elif event_type == "step_finish":
-            tokens_data = part.get("tokens") or {}
-            ctx = (
-                (tokens_data.get("input", 0) or 0)
-                + (tokens_data.get("output", 0) or 0)
-                + (tokens_data.get("reasoning", 0) or 0)
-                + ((tokens_data.get("cache") or {}).get("read", 0) or 0)
-                + ((tokens_data.get("cache") or {}).get("write", 0) or 0)
-            )
-            if current_assistant is not None:
-                current_assistant.set_context(ctx)
-                inp = tokens_data.get("input", 0) or 0
-                out = tokens_data.get("output", 0) or 0
-                cache_read = (tokens_data.get("cache") or {}).get("read", 0) or 0
-                if inp or out or cache_read:
-                    current_assistant.set_tokens(
-                        Tokens(input=inp, output=out, cache_read=cache_read)
-                    )
-
-    close_assistant_turn()
-
-    if user_prompt:
-        turns.insert(
-            0,
-            Turn(
-                role="user",
-                content=[TextBlock(text=user_prompt)],
-                started_at=0.0,
+    @classmethod
+    def of(cls, message: dict) -> _Usage:
+        tokens = message.get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        return cls(
+            tokens=Tokens(
+                input=tokens.get("input", 0),
+                output=tokens.get("output", 0),
+                cache_read=cache.get("read", 0),
             ),
+            cache_write=cache.get("write", 0),
+            reasoning=tokens.get("reasoning", 0),
+            cost=message.get("cost"),
         )
 
-    return turns, subagent_session_map
-
-
-class _AssistantTurnBuilder:
-    def __init__(self, message_id: str):
-        self.message_id = message_id
-        self.content: list[Any] = []
-        self.context: int | None = None
-        self.started_at: float | None = None
-        self.tokens: Tokens | None = None
-        self.model: str | None = None
-
-    def add_text(self, text: str) -> None:
-        if text:
-            self.content.append(TextBlock(text=text))
-
-    def add_thinking(self, text: str) -> None:
-        if text:
-            self.content.append(ThinkingBlock(text=text))
-
-    def add_tool_call(self, block: ToolCallBlock) -> None:
-        self.content.append(block)
-
-    def set_context(self, ctx: int) -> None:
-        self.context = ctx
-
-    def set_started_at(self, ts: float) -> None:
-        self.started_at = ts
-
-    def set_tokens(self, tokens: Tokens) -> None:
-        self.tokens = tokens
-
-    def set_model(self, model: str) -> None:
-        self.model = model or None
-
-    def build(self) -> Turn | None:
-        if not self.content:
-            return None
-        return Turn(
-            role="assistant",
-            content=self.content,
-            context=self.context,
-            started_at=self.started_at,
-            tokens=self.tokens,
-            model=self.model,
+    @property
+    def context(self) -> int:
+        tokens = self.tokens
+        return (
+            tokens.input
+            + tokens.output
+            + tokens.cache_read
+            + self.cache_write
+            + self.reasoning
         )
 
 
-def _tool_call_from_event(part: dict) -> tuple[ToolCallBlock | None, str | None]:
-    """Returns (ToolCallBlock, subagent_session_id or None)."""
-    tool_state = part.get("state") or {}
-    tool = part.get("tool")
-    call_id = part.get("callID", "")
-    if not tool:
-        return None, None
+@dataclass
+class _Session:
+    turns: list[Turn] = field(default_factory=list)
+    subagents: list[tuple[ToolCallBlock, str]] = field(default_factory=list)
+    """The calls that started a subagent, each with the session of it."""
+    usage: list[_Usage] = field(default_factory=list)
 
-    status_raw = tool_state.get("status", "completed")
-    inp = tool_state.get("input") or {}
-    if not isinstance(inp, dict):
-        inp = {}
-    output = tool_state.get("output", "")
-    error = tool_state.get("error", "")
 
-    if status_raw == "error":
-        status = _classify_error(error)
-        result = error
-    elif status_raw in ("pending", "running"):
-        status = "aborted"
-        result = ""
-    else:
+def _load_messages(db: Path, session_id: str) -> list[dict]:
+    """The messages of a session in order, each with its `type`."""
+    uri = f"file:{quote(str(db))}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        messages = conn.execute(
+            "SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq",
+            (session_id,),
+        ).fetchall()
+        parts = conn.execute(
+            "SELECT message_id, data FROM session_part WHERE session_id = ? "
+            "ORDER BY message_id, ordinal",
+            (session_id,),
+        ).fetchall()
+    contents: dict[str, list[dict]] = {}
+    for message_id, data in parts:
+        contents.setdefault(message_id, []).append(_json_object(data))
+    return [
+        {**_json_object(data), "type": type_, "parts": contents.get(message_id, [])}
+        for message_id, type_, data in messages
+    ]
+
+
+def _json_object(data: str | None) -> dict:
+    try:
+        value = json.loads(data or "")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _parse_session(messages: list[dict]) -> _Session:
+    session = _Session()
+    for message in messages:
+        type_ = message["type"]
+        # A synthetic message is how the agent hears from its subagents and
+        # its background commands.
+        if type_ in ("user", "synthetic"):
+            session.turns.append(
+                Turn(
+                    role="user",
+                    content=[TextBlock(text=message.get("text", ""))],
+                    started_at=_seconds(message.get("time"), "created"),
+                )
+            )
+        elif type_ == "assistant":
+            usage = _Usage.of(message)
+            session.usage.append(usage)
+            content = [
+                block
+                for part in message["parts"]
+                if (block := _content_block(part, session)) is not None
+            ]
+            if content:
+                session.turns.append(_assistant_turn(message, content, usage))
+        elif type_ == "compaction":
+            session.usage.append(_Usage.of(message))
+    return session
+
+
+def _content_block(part: dict, session: _Session) -> ContentBlock | None:
+    """The block for a *part* of a message, noting in *session* the subagent
+    that it started."""
+    type_ = part.get("type")
+    if type_ == "tool":
+        block = _tool_call(part)
+        metadata = part["state"].get("metadata") or {}
+        if block.name == "subagent" and metadata.get("sessionID"):
+            session.subagents.append((block, metadata["sessionID"]))
+        return block
+    text = part.get("text")
+    if not text:
+        return None
+    if type_ == "reasoning":
+        return ThinkingBlock(text=text)
+    return TextBlock(text=text)
+
+
+def _assistant_turn(message: dict, content: list[ContentBlock], usage: _Usage) -> Turn:
+    model = message.get("model") or {}
+    known = usage.context > 0
+    return Turn(
+        role="assistant",
+        content=content,
+        context=usage.context if known else None,
+        started_at=_seconds(message.get("time"), "created"),
+        tokens=usage.tokens if known else None,
+        model=f"{model['providerID']}/{model['id']}" if model else None,
+    )
+
+
+def _seconds(time: dict | None, *names: str) -> float | None:
+    """The first of the times in *names* that is known."""
+    for name in names:
+        if time and time.get(name):
+            return time[name] / 1000.0
+    return None
+
+
+def _tool_call(part: dict) -> ToolCallBlock:
+    state = part["state"]
+    status = state["status"]
+    result = [
+        item["text"] for item in state.get("content") or () if item["type"] == "text"
+    ]
+    if status == "error":
+        error = state["error"]
+        interrupted = (state.get("metadata") or {}).get("interrupted")
+        if error["type"] == "aborted" or interrupted:
+            status = "aborted"
+        elif error["type"] == "permission.rejected":
+            status = "permission_denied"
+        result.insert(0, error["message"])
+    elif status == "completed":
         status = "ok"
-        result = output if isinstance(output, str) else json.dumps(output, default=str)
-
-    time_info = tool_state.get("time") or {}
-    started_at = time_info["start"] / 1000.0 if time_info.get("start") else None
-    duration_ms = None
-    if time_info.get("start") and time_info.get("end"):
-        duration_ms = int(time_info["end"] - time_info["start"])
-
-    subagent_session_id = None
-    if tool == "task":
-        metadata = tool_state.get("metadata") or {}
-        if isinstance(metadata, dict):
-            subagent_session_id = metadata.get("sessionId")
-
+    else:
+        status = "aborted"
+    started_at = _seconds(part.get("time"), "ran", "created")
+    completed_at = _seconds(part.get("time"), "completed")
+    input_ = state.get("input")
     return ToolCallBlock(
-        tool_use_id=call_id,
-        name=tool,
-        input=dict(inp),
+        tool_use_id=part["id"],
+        name=part["name"],
+        # Text while the model is still writing it.
+        input=input_ if isinstance(input_, dict) else {},
         status=status,
-        result=result,
+        result="\n".join(result),
         started_at=started_at,
-        duration_ms=duration_ms,
-    ), subagent_session_id
-
-
-def _classify_error(error: str) -> str:
-    if not error:
-        return "error"
-    low = error.lower()
-    for pattern in _PERMISSION_DENIED_PATTERNS:
-        if pattern in low:
-            return "permission_denied"
-    return "error"
+        duration_ms=(
+            round((completed_at - started_at) * 1000)
+            if started_at and completed_at
+            else None
+        ),
+    )
 
 
 def _record_skill_invocations(
@@ -326,11 +306,11 @@ def _record_skill_invocations(
             if (
                 isinstance(block, ToolCallBlock)
                 and block.name == "skill"
-                and block.input.get("name")
+                and block.input.get("id")
             ):
                 turn.skill_invocations.append(
                     SkillInvocation(
-                        skill_name=str(block.input["name"]),
+                        skill_name=str(block.input["id"]),
                         trigger_kind="skill_tool",
                         triggered_by_tool_use_id=block.tool_use_id,
                     )
@@ -381,276 +361,52 @@ def _count_tool_statuses(
 
 
 def _build_metrics(
-    wall_time_seconds: float,
-    trajectory: list[Turn],
-    db_metrics: dict[str, Any],
+    wall_time_seconds: float, trajectory: list[Turn], usage: list[_Usage]
 ) -> Metrics:
-    tokens = Tokens(
-        input=db_metrics.get("input", 0),
-        output=db_metrics.get("output", 0),
-        cache_read=db_metrics.get("cache_read", 0),
-    )
-    # cost is None when no step_finish events reported cost (e.g. killed early).
-    raw_cost = db_metrics.get("cost")
-    cost_usd = round(raw_cost, 6) if isinstance(raw_cost, (int, float)) else None
-
+    costs = [request.cost for request in usage if request.cost is not None]
     n_tool_calls, n_tool_errors, n_permission_denied, n_tool_rejected = (
         _count_tool_statuses(trajectory)
     )
-
     return Metrics(
         wall_time_seconds=round(wall_time_seconds, 3),
-        tokens=tokens,
-        cost_usd=cost_usd,
-        peak_context=db_metrics.get("peak_context", 0),
+        tokens=Tokens(
+            input=sum(request.tokens.input for request in usage),
+            output=sum(request.tokens.output for request in usage),
+            cache_read=sum(request.tokens.cache_read for request in usage),
+        ),
+        cost_usd=round(sum(costs), 6) if costs else None,
+        peak_context=max((request.context for request in usage), default=0),
         turn_count=sum(1 for t in trajectory if t.role == "assistant"),
         n_tool_calls=n_tool_calls,
         n_tool_errors=n_tool_errors,
         n_permission_denied=n_permission_denied,
         n_tool_rejected=n_tool_rejected,
         raw={
-            "cache_write": db_metrics.get("cache_write", 0),
-            "reasoning": db_metrics.get("reasoning", 0),
+            "cache_write": sum(request.cache_write for request in usage),
+            "reasoning": sum(request.reasoning for request in usage),
         },
     )
 
 
 def _attach_subagents(
-    trajectory: list[Turn],
-    session_ids: dict[str, str],
-    load: Callable[[str], list[dict]],
-    seen: set[str | None],
-) -> list[dict]:
-    """Attach the subagents' own turns to the `task` calls that started them.
+    session: _Session, load: Callable[[str], _Session], seen: set[str | None]
+) -> list[_Usage]:
+    """Attach the subagents' own turns to the calls of *session* that started
+    them.
 
-    *session_ids* maps the id of a call to the session it started, and *load*
-    reads the events of one. A later call can resume the session of an earlier
-    one, which holds the turns of both: it is attached once, to the first.
+    A later call can send a follow-up to the subagent of an earlier one, whose
+    session then holds the turns of both: it is attached once, to the first.
 
-    Returns the events of all sessions attached.
+    Returns what the requests of all subagents attached took.
     """
-    attached: list[dict] = []
-    for turn in trajectory:
-        for block in turn.content:
-            if not isinstance(block, ToolCallBlock):
-                continue
-            session_id = session_ids.get(block.tool_use_id)
-            if session_id is None or session_id in seen:
-                continue
-            seen.add(session_id)
-            events = load(session_id)
-            if not events:
-                continue
-            block.subagent, nested = _build_trajectory(events)
-            attached += events
-            attached += _attach_subagents(block.subagent, nested, load, seen)
-    return attached
-
-
-def _normalize_db_events(raw_events: list[dict]) -> list[dict]:
-    """Convert DB-stored events into the NDJSON stream format.
-
-    When events carry `_msg_id` (injected by _load_session_events), the
-    actual DB message_id is used as messageID so turns group correctly.
-    Without it (legacy path) synthetic IDs are generated on step-start
-    boundaries. The `_model` field is embedded in step-start parts so
-    _build_trajectory can set it on each Turn. The `_time_created` DB column
-    timestamp is used instead of the (absent) JSON timestamp field.
-    """
-    events: list[dict] = []
-    current_msg_id = ""
-    msg_counter = 0
-
-    for db_row in raw_events:
-        et = db_row.get("type", "")
-        session_id = db_row.get("sessionID", "")
-        # Prefer DB column timestamp; fall back to event-embedded timestamp.
-        timestamp = db_row.get("_time_created") or db_row.get("timestamp", 0)
-        model = db_row.get("_model", "")
-
-        # Determine messageID: use actual DB message_id when available,
-        # otherwise synthesize one on step-start boundaries.
-        actual_msg_id = db_row.get("_msg_id", "")
-        if actual_msg_id:
-            current_msg_id = actual_msg_id
-        elif et == "step-start":
-            msg_counter += 1
-            current_msg_id = f"msg_db_{msg_counter}"
-
-        if et == "text":
-            events.append(
-                {
-                    "type": "text",
-                    "sessionID": session_id,
-                    "timestamp": timestamp,
-                    "part": {
-                        "type": "text",
-                        "text": db_row.get("text", ""),
-                        "role": db_row.get("_role", ""),
-                        "messageID": current_msg_id,
-                        "sessionID": session_id,
-                    },
-                }
-            )
-
-        elif et == "step-start":
-            events.append(
-                {
-                    "type": "step_start",
-                    "sessionID": session_id,
-                    "timestamp": timestamp,
-                    "part": {
-                        "type": "step-start",
-                        "messageID": current_msg_id,
-                        "sessionID": session_id,
-                        "model": model,
-                    },
-                }
-            )
-
-        elif et == "reasoning":
-            text = db_row.get("text", "")
-            if text:
-                events.append(
-                    {
-                        "type": "reasoning",
-                        "sessionID": session_id,
-                        "timestamp": timestamp,
-                        "part": {
-                            "type": "reasoning",
-                            "text": text,
-                            "messageID": current_msg_id,
-                            "sessionID": session_id,
-                        },
-                    }
-                )
-
-        elif et == "tool":
-            state = db_row.get("state") or {}
-            events.append(
-                {
-                    "type": "tool_use",
-                    "sessionID": session_id,
-                    "timestamp": timestamp,
-                    "part": {
-                        "type": "tool_use",
-                        "tool": db_row.get("tool", ""),
-                        "callID": db_row.get("callID", ""),
-                        "state": state,
-                        "messageID": current_msg_id,
-                        "sessionID": session_id,
-                    },
-                }
-            )
-
-        elif et == "step-finish":
-            events.append(
-                {
-                    "type": "step_finish",
-                    "sessionID": session_id,
-                    "timestamp": timestamp,
-                    "part": {
-                        "type": "step-finish",
-                        "tokens": db_row.get("tokens"),
-                        "cost": db_row.get("cost"),
-                        "reason": db_row.get("reason"),
-                        "messageID": current_msg_id,
-                        "sessionID": session_id,
-                    },
-                }
-            )
-
-        elif et == "error":
-            events.append(
-                {
-                    "type": "error",
-                    "sessionID": session_id,
-                    "timestamp": timestamp,
-                    "error": db_row.get("error"),
-                }
-            )
-
-    return events
-
-
-def _load_session_events(
-    db: Path, session_id: str, assistant_only: bool = False
-) -> list[dict]:
-    """Load and normalize DB events for a session.
-
-    assistant_only=True filters to assistant-message parts only — correct for
-    building the main-session transcript (user prompt comes from the explicit
-    user_prompt parameter instead). False (default) includes all parts,
-    which is the right choice for subagents where we want the full turn set.
-    """
-    uri = f"file:{quote(str(db))}?mode=ro"
-    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
-        messages = {
-            message_id: _json_object(data)
-            for message_id, data in conn.execute(
-                "SELECT id, data FROM message WHERE session_id = ?", (session_id,)
-            )
-        }
-        parts = conn.execute(
-            "SELECT data, message_id, time_created "
-            "FROM part WHERE session_id = ? ORDER BY time_created, id",
-            (session_id,),
-        ).fetchall()
-    events: list[dict] = []
-    for data, message_id, time_created in parts:
-        part = _json_object(data)
-        message = messages.get(message_id, {})
-        role = message.get("role", "")
-        if not part or (assistant_only and role != "assistant"):
+    usage: list[_Usage] = []
+    for block, session_id in session.subagents:
+        if session_id in seen:
             continue
-        model = message.get("modelID", "")
-        if model and message.get("providerID"):
-            model = f"{message['providerID']}/{model}"
-        events.append(
-            {
-                **part,
-                "sessionID": session_id,
-                "_msg_id": message_id,
-                "_role": role,
-                "_model": model,
-                "_time_created": time_created,
-            }
-        )
-    return _normalize_db_events(events)
-
-
-def _json_object(data: str | None) -> dict:
-    try:
-        value = json.loads(data or "")
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def _aggregate_session_metrics(events: list[dict]) -> dict[str, Any]:
-    metrics: dict[str, Any] = {
-        "input": 0,
-        "output": 0,
-        "cache_read": 0,
-        "cache_write": 0,
-        "reasoning": 0,
-        "peak_context": 0,
-        "cost": None,  # None until at least one step_finish reports cost data
-    }
-    for event in events:
-        if event.get("type") != "step_finish":
-            continue
-        part = event.get("part") or {}
-        tokens = part.get("tokens") or {}
-        metrics["input"] += tokens.get("input", 0) or 0
-        metrics["output"] += tokens.get("output", 0) or 0
-        metrics["reasoning"] += tokens.get("reasoning", 0) or 0
-        cache = tokens.get("cache") or {}
-        metrics["cache_read"] += cache.get("read", 0) or 0
-        metrics["cache_write"] += cache.get("write", 0) or 0
-        total = tokens.get("total", 0) or 0
-        metrics["peak_context"] = max(metrics["peak_context"], total)
-        cost = part.get("cost")
-        if isinstance(cost, (int, float)):
-            metrics["cost"] = (metrics["cost"] or 0.0) + cost
-    return metrics
+        seen.add(session_id)
+        subagent = load(session_id)
+        if subagent.turns:
+            block.subagent = subagent.turns
+        usage += subagent.usage
+        usage += _attach_subagents(subagent, load, seen)
+    return usage

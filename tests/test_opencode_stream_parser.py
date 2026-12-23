@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -71,10 +72,10 @@ def test_skill_detection_positive():
             "tool_use",
             {
                 "tool": "skill",
-                "callID": "call_1",
+                "id": "call_1",
                 "state": {
                     "status": "completed",
-                    "input": {"name": "test-skill"},
+                    "input": {"id": "test-skill"},
                     "output": "<skill_content>...</skill_content>",
                 },
             },
@@ -99,10 +100,10 @@ def test_negative_trigger_read_tool_fires_kill():
             "tool_use",
             {
                 "tool": "read",
-                "callID": "call_2",
+                "id": "call_2",
                 "state": {
                     "status": "completed",
-                    "input": {"filePath": "/tmp/.opencode/skills/my-skill/SKILL.md"},
+                    "input": {"path": "/tmp/.opencode/skills/my-skill/SKILL.md"},
                     "output": "skill content",
                 },
             },
@@ -123,8 +124,8 @@ def test_negative_trigger_non_skill_tool():
         _make_line(
             "tool_use",
             {
-                "tool": "bash",
-                "callID": "call_3",
+                "tool": "shell",
+                "id": "call_3",
                 "state": {
                     "status": "completed",
                     "input": {"command": "ls"},
@@ -175,10 +176,10 @@ def test_negative_trigger_skill_fired_no_kill():
             "tool_use",
             {
                 "tool": "skill",
-                "callID": "call_4",
+                "id": "call_4",
                 "state": {
                     "status": "completed",
-                    "input": {"name": "some-skill"},
+                    "input": {"id": "some-skill"},
                     "output": "...",
                 },
             },
@@ -232,13 +233,12 @@ _ECHOING_OPENCODE = """
     path = pathlib.Path(os.environ["XDG_DATA_HOME"], "opencode", "opencode.db")
     path.parent.mkdir(parents=True)
     conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE message (id, session_id, time_created, data)")
-    conn.execute("CREATE TABLE part (id, message_id, session_id, time_created, data)")
-    conn.execute("INSERT INTO message VALUES ('m', 's', 1, '{\\"role\\": \\"assistant\\"}')")
-    text = {"type": "text", "text": json.dumps([sys.argv[1:], prompt])}
-    for number, part in enumerate([{"type": "step-start"}, text]):
-        row = (number, "m", "s", number, json.dumps(part))
-        conn.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?)", row)
+    conn.execute("CREATE TABLE session_message (id, session_id, type, seq, data)")
+    conn.execute("CREATE TABLE session_part (message_id, session_id, ordinal, data)")
+    conn.execute("INSERT INTO session_message VALUES ('m', 's', 'assistant', 1, '{}')")
+    text = json.dumps([sys.argv[1:], prompt])
+    part = json.dumps({"type": "text", "text": text})
+    conn.execute("INSERT INTO session_part VALUES ('m', 's', 0, ?)", [part])
     conn.commit()
 """
 
@@ -285,49 +285,67 @@ def test_invoke_passes_prompt_and_extra_args_and_reads_the_childs_database(
 
 
 @pytest.mark.parametrize(
-    ("data", "error", "retry_after"),
+    ("reported", "error", "retry_after"),
     [
         (
-            {
-                "message": "slow down",
-                "statusCode": 429,
-                "responseHeaders": {"retry-after": "7"},
-            },
+            {"type": "provider.rate-limit", "status": 429, "retryAfterMs": 7500},
             RateLimitError,
-            7.0,
+            7.5,
         ),
-        ({"message": "overloaded", "statusCode": 529}, RateLimitError, None),
-        ({"message": "Rate limit reached for m"}, RateLimitError, None),
+        ({"type": "provider.rate-limit"}, RateLimitError, None),
+        ({"type": "provider.internal", "status": 529}, RateLimitError, None),
+        ({"type": "provider.quota", "status": 429}, RateLimitExhausted, None),
         (
-            {"message": "Quota exceeded. Check your plan and billing details."},
+            {"type": "provider.go-limit", "status": 429, "retryAfterMs": 9_000_000},
             RateLimitExhausted,
             None,
         ),
-        (
-            {
-                "message": "Too many requests",
-                "statusCode": 429,
-                "responseBody": '{"error": {"code": "insufficient_quota"}}',
-            },
-            RateLimitExhausted,
-            None,
-        ),
-        ({"message": "no such model", "statusCode": 404}, FrameworkError, None),
-        ("no such model", FrameworkError, None),
+        ({"type": "provider.no-route"}, FrameworkError, None),
     ],
 )
 def test_invoke_reports_what_opencode_gave_up_on(
-    fake_cli, tmp_path, data, error, retry_after
+    fake_cli, tmp_path, reported, error, retry_after
 ):
-    event = {"type": "error", "error": {"name": "APIError", "data": data}}
+    event = {"type": "error", "error": {**reported, "message": "no luck"}}
     fake_cli("opencode", f"print({json.dumps(event)!r})\nraise SystemExit(1)")
 
-    with pytest.raises(error) as exc_info:
+    with pytest.raises(error, match=f"{reported['type']}: no luck") as exc_info:
         _invoke(tmp_path)
 
     assert exc_info.type is error
-    assert (data if isinstance(data, str) else data["message"]) in str(exc_info.value)
     assert getattr(exc_info.value, "retry_after", None) == retry_after
+
+
+def test_invoke_quotes_an_error_without_a_message(fake_cli, tmp_path):
+    fake_cli("opencode", """print('{"type": "error", "error": {"a": 1}}'); exit(1)""")
+    with pytest.raises(FrameworkError, match=r'errors: \{"a": 1\}'):
+        _invoke(tmp_path)
+
+
+_CONFIG_REPORTING_OPENCODE = """
+    import os, pathlib, sys
+
+    names = ["OPENCODE_CONFIG_DIR", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"]
+    config_dir, no_claude_skills = map(os.environ.get, names)
+    files = config_dir and [p.name for p in pathlib.Path(config_dir).iterdir()]
+    sys.exit(f"files={files} no_claude_skills={no_claude_skills} cwd={os.listdir()}")
+"""
+
+
+@pytest.mark.parametrize(
+    ("pure", "expected"),
+    [
+        (True, "files=['AGENTS.md'] no_claude_skills=1 cwd=[]"),
+        (False, "files=None no_claude_skills=None cwd=[]"),
+    ],
+)
+def test_invoke_keeps_the_personal_config_out_of_pure_runs(
+    fake_cli, tmp_path, monkeypatch, pure, expected
+):
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    fake_cli("opencode", _CONFIG_REPORTING_OPENCODE)
+    with pytest.raises(FrameworkError, match=re.escape(expected)):
+        _invoke(tmp_path, pure=pure)
 
 
 def test_invoke_cuts_a_trigger_run_at_the_first_skill(fake_cli, tmp_path, monkeypatch):
@@ -335,8 +353,8 @@ def test_invoke_cuts_a_trigger_run_at_the_first_skill(fake_cli, tmp_path, monkey
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     part = {
         "tool": "skill",
-        "callID": "c1",
-        "state": {"status": "completed", "input": {"name": "demo"}},
+        "id": "c1",
+        "state": {"status": "completed", "input": {"id": "demo"}},
     }
     event = {"type": "tool_use", "sessionID": "s", "part": part}
     fake_cli(

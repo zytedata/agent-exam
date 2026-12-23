@@ -165,10 +165,21 @@ Common fields
 ``opencode``
 ------------
 
+OpenCode 2.0 or later is needed.
+
 ``pure``
-    Run OpenCode with ``--pure``, which disables external plugins. Defaults to
-    ``true``, and keeps evals hermetic the way ``blocked_plugins`` does from
-    the other direction.
+    Keep your own OpenCode setup out of runs: everything in
+    :file:`~/.config/opencode`, such as :file:`opencode.json`, plugins,
+    :file:`AGENTS.md` and skills, and also :file:`~/.claude/CLAUDE.md` and the
+    skills in :file:`~/.claude/skills`. Defaults to ``true``. Providers and
+    credentials added with ``opencode auth`` keep working.
+
+    Set it to ``false`` to use a provider or a model that your
+    :file:`opencode.json` defines. The MCP servers in there are then attached
+    as well.
+
+    OpenCode has no way to leave out the skills in :file:`~/.agents/skills`.
+    ``doctor`` warns if one of them has the name of a skill under test.
 
 Transcripts are read from the database OpenCode keeps its sessions in: the one
 ``OPENCODE_DB`` or ``XDG_DATA_HOME`` name in the environment of the run, or
@@ -413,6 +424,10 @@ sees, and the ones set up in the developer's own harness config are left out.
 A per-task ``allowed_tools`` allowlist covers every attached server on its
 own, since a list that named only native tools would deny the tools the task
 is about.
+
+OpenCode by default has the agent call MCP tools from code that it writes
+("Code Mode"). Runs turn that off for these servers, so that the agent gets the
+tools as such and each call can be graded.
 
 A server that fails to connect leaves the agent silently without its tools, so
 an attempt whose harness reports one is an ``error`` rather than a graded
