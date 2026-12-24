@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import threading
@@ -654,6 +655,19 @@ def test_resolve_reports_an_oauth_token_endpoint_failure(tmp_path, monkeypatch):
     cfg = load_config(_project(tmp_path, _OAUTH_CONFIG))
 
     with pytest.raises(UsageError, match=r"request to"):
+        resolve_servers(cfg)
+
+
+@pytest.mark.parametrize("body", [b"<html>Down for maintenance</html>", b"[]"])
+def test_resolve_reports_an_oauth_response_that_makes_no_sense(
+    tmp_path, monkeypatch, body
+):
+    monkeypatch.setenv("REPORTS_CLIENT_ID", "id")
+    monkeypatch.setenv("REPORTS_CLIENT_SECRET", "secret")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: io.BytesIO(body))
+    cfg = load_config(_project(tmp_path, _OAUTH_CONFIG))
+
+    with pytest.raises(UsageError, match="answered with something other than JSON"):
         resolve_servers(cfg)
 
 

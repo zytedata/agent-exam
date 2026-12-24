@@ -35,8 +35,8 @@ repos:
   hooks:
     - id: zizmor
       args: [--no-progress, --fix]
-# Local mirror of the CI secrets gate so contributors catch secrets before they
-# push. The authoritative enforcement is the org ruleset + central workflow.
+# The secrets scan. CI runs it through the pre-commit tox environment; installing
+# the hooks locally catches secrets before they are pushed.
 - repo: https://github.com/Yelp/detect-secrets
   rev: v1.5.0
   hooks:

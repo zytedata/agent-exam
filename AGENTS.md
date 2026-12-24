@@ -60,9 +60,6 @@ streams.
   untracked files before trusting a green run.
 - The `min` env pins every dependency floor. If a change needs a newer API,
   raise the floor in `pyproject.toml` *and* the pin in `tox.ini` together.
-- `tomllib` is 3.11+; the package supports 3.10 through a `tomli` fallback in
-  `agent_exam/config.py`. Import it from there rather than adding new direct
-  imports.
 - Pydantic and dataclass fields resolve annotations at run time, so their
   imports must stay out of `TYPE_CHECKING` blocks. Ruff knows this via
   `runtime-evaluated-base-classes`; do not "fix" it by moving them.

@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Eval framework for agent skills, across Claude Code, Codex CLI, Copilot CLI and OpenCode"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Mikhail Korobov" }]
 keywords = ["agent", "claude-code", "codex", "eval", "llm", "skills"]
 classifiers = [
@@ -19,7 +19,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -28,11 +27,13 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
+    "anyio>=4.9",
     "claude-measure-usage>=0.1.0",
     "click>=8.1",
-    "pydantic>=2.1",
+    "httpx2>=2.5.0",
+    "mcp>=2.2.0",
+    "pydantic>=2.12",
     "pyyaml>=6.0",
-    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [dependency-groups]

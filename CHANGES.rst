@@ -9,6 +9,16 @@ Some fixes change how runs are graded: an eval that passed because of a bug may
 now fail, and token, context and cost numbers may differ from those of earlier
 runs.
 
+Requirements
+------------
+
+-   Dropped support for Python 3.10, which no longer gets security fixes.
+
+-   New dependencies: ``anyio``, ``httpx2`` and ``mcp``. ``pydantic`` 2.12 or
+    later is now required. As ``mcp`` has to be 2.2.0 or later, agent-exam can no
+    longer be installed in the same environment as a project that needs
+    ``mcp`` 1.x.
+
 All harnesses
 -------------
 
@@ -80,6 +90,27 @@ Configuration
 
 MCP servers
 -----------
+
+-   ``doctor`` and the runner now check that the tools ``kind: trigger``
+    tasks target exist, by asking each MCP server the tasks attach for its
+    tools. A target no attached server serves is a FAIL, with the closest
+    names suggested, and a run refuses to start on one; a server that cannot
+    be asked is a warning, and the targets it may serve go unchecked. A missing
+    target of a task with ``setup.env`` is a warning too, as the server may go by
+    that.
+
+    This replaces the guess from the name alone, which failed a bare
+    ``mcp_tool:`` whenever it began with an attached server's name — every
+    tool named after its server, such as ``notion-search`` on a server called
+    ``notion``, tripped it.
+
+-   MCP tools with a dot or another special character in their name, such as
+    ``docs.search``, can be named the way the server announces them on every
+    harness. Claude Code and OpenCode call that one ``docs_search``, which was
+    the only name that matched there. Both now do.
+
+-   An OAuth token endpoint that answers with something other than JSON is now
+    reported as such, instead of ending ``doctor`` or the run with a traceback.
 
 -   Access tokens are renewed if they would not last for an attempt.
 

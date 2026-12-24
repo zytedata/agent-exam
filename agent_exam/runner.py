@@ -22,6 +22,7 @@ from .hooks import call_pre_run_hook
 from .ids import new_run_id
 from .judge import JudgeCache, build_judge_call
 from .mcp import preflight as mcp_preflight
+from .mcp import tool_inventory
 from .pool import (
     AttemptOutcome,
     PoolPlan,
@@ -32,6 +33,7 @@ from .pool import (
 from .providers import get_provider
 from .providers.skill_staging import discover_skills
 from .report import AttemptReport, exit_code, report_to_dict, score_attempt
+from .schemas import CheckResult
 from .scoring_context import ScoringContext
 from .serde import write_json
 from .tasks import (
@@ -42,14 +44,13 @@ from .tasks import (
     load_suite_config,
     select_by_tags,
 )
-from .validation import validate_suite
+from .validation import check_trigger_tools, trigger_servers, validate_suite
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from .config import Config
     from .providers.base import Provider
-    from .schemas import CheckResult
 
 
 @dataclass
@@ -438,6 +439,12 @@ def _check_environment(cfg: Config, provider: Provider, tasks: list[Task]) -> No
         if warning.status == "WARN":
             _emit_warning(warning)
 
+    # The tools the trigger tasks target have to exist on the servers they
+    # attach, or every positive case fails as a routing miss. Each server is
+    # asked for its tools; one that cannot be asked leaves its targets
+    # unchecked, with a warning, rather than standing in the way of the run.
+    _check_trigger_tools(cfg, tasks)
+
 
 @contextlib.contextmanager
 def _run_tmp_root(*, cleanup: bool) -> Iterator[Path]:
@@ -715,6 +722,34 @@ def _lookup_task(tasks: list[Task], suite: str, name: str) -> Task:
         if t.suite == suite and t.name == name:
             return t
     raise KeyError(f"task {suite}::{name} not found in plan")
+
+
+def _check_trigger_tools(cfg: Config, tasks: list[Task]) -> None:
+    inventory = tool_inventory(cfg, trigger_servers(cfg, tasks))
+    for name, error in sorted(inventory.errors.items()):
+        _emit_warning(
+            CheckResult(
+                name="mcp tool listing",
+                status="WARN",
+                hint=f"{name}: {error}; the trigger tools it may serve were not checked",
+            )
+        )
+    checks = [
+        check
+        for suite in sorted({t.suite for t in tasks})
+        for check in check_trigger_tools(
+            suite, cfg, [t for t in tasks if t.suite == suite], inventory
+        )
+    ]
+    for check in checks:
+        if check.status == "WARN":
+            _emit_warning(check)
+    fails = [check for check in checks if check.status == "FAIL"]
+    if fails:
+        raise UsageError(
+            "trigger tools the attached mcp_servers do not serve:\n  "
+            + "\n  ".join(f"{c.name}: {c.hint}" for c in fails)
+        )
 
 
 def _emit_warning(check: CheckResult) -> None:
