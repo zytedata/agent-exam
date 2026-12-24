@@ -245,6 +245,20 @@ def test_interrupted_harness_that_will_not_exit_is_killed(
     assert _wait_until_dead(harness)
 
 
+def test_interrupt_during_startup_ends_the_harness(cwd, monkeypatch):
+    started = []
+
+    def interrupted(process, cwd):
+        started.append(process)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_run, "kill_if_orphaned", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _run("import time; time.sleep(60)", cwd)
+    assert started[0].returncode is not None
+    assert not cli_run._running
+
+
 @pytest.mark.parametrize("watching", [True, False])
 def test_second_interrupt_does_not_wait_for_the_harness(
     cwd, watching, interrupt_at, monkeypatch

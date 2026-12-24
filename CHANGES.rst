@@ -41,7 +41,8 @@ All harnesses
     Ctrl+C, with exit status 143.
 
 -   After Ctrl+C, agents get up to two seconds to stop what they started. A
-    second Ctrl+C stops them at once.
+    second Ctrl+C stops them at once. An agent that is only just starting is
+    stopped too, where it could be left running.
 
 -   An attempt that breaks down is reported as an error, and the others still
     run. The exit status is then 1, also with ``--without-skill``,

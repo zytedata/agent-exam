@@ -178,23 +178,25 @@ def run_cli(
         env=env,
         start_new_session=True,
     )
-    _running[process] = cwd
-    stop_watching = kill_if_orphaned(process, cwd)
+    stop_watching = None
     failures: list[Exception] = []
-    jobs: list[tuple[Callable, tuple]] = [
-        (_drain_to_the_end, (process.stdout, drain_stdout, failures)),
-        (drain_stderr, (process.stderr, state)),
-    ]
-    if prompt is not None:
-        # From a thread, since a prompt can exceed the pipe buffer.
-        jobs.append((feed_stdin, (process, prompt)))
-    threads = [
-        threading.Thread(target=target, args=args, daemon=True) for target, args in jobs
-    ]
-    for thread in threads:
-        thread.start()
-
     try:
+        _running[process] = cwd
+        stop_watching = kill_if_orphaned(process, cwd)
+        jobs: list[tuple[Callable, tuple]] = [
+            (_drain_to_the_end, (process.stdout, drain_stdout, failures)),
+            (drain_stderr, (process.stderr, state)),
+        ]
+        if prompt is not None:
+            # From a thread, since a prompt can exceed the pipe buffer.
+            jobs.append((feed_stdin, (process, prompt)))
+        threads = [
+            threading.Thread(target=target, args=args, daemon=True)
+            for target, args in jobs
+        ]
+        for thread in threads:
+            thread.start()
+
         if state.skill_detection_enabled:
             timed_out, cut_short = _wait_for_trigger(
                 process, state, timeout_seconds, poll, cut_grace
@@ -202,12 +204,17 @@ def run_cli(
         else:
             timed_out = wait_or_terminate(process, timeout_seconds)
             cut_short = False
+    except BaseException:
+        # Ctrl+C, which can also come before the wait has begun.
+        terminate_tree(process, sigterm_timeout=INTERRUPT_GRACE)
+        raise
     finally:
-        stop_watching.set()
+        if stop_watching is not None:
+            stop_watching.set()
         # Also what closes the pipes: a background process of the agent's can
         # hold on to them, and the drain threads would wait for it.
         kill_leftovers(process, cwd)
-        del _running[process]
+        _running.pop(process, None)
     wall_time = time.monotonic() - started
     for thread in threads:
         thread.join(timeout=_DRAIN_TIMEOUT)
@@ -252,19 +259,15 @@ def _wait_for_trigger(
     """Wait for the trigger to settle, the harness to exit, or the time to run
     out. Returns ``(timed_out, cut_short)``."""
     deadline = time.monotonic() + timeout_seconds
-    try:
-        while process.poll() is None:
-            if poll is not None:
-                poll()
-            if state.kill_signal.wait(timeout=_POLL_INTERVAL):
-                terminate_tree(process, sigterm_timeout=cut_grace)
-                return False, True
-            if time.monotonic() >= deadline:
-                terminate_tree(process)
-                return True, False
-    except BaseException:
-        terminate_tree(process, sigterm_timeout=INTERRUPT_GRACE)
-        raise
+    while process.poll() is None:
+        if poll is not None:
+            poll()
+        if state.kill_signal.wait(timeout=_POLL_INTERVAL):
+            terminate_tree(process, sigterm_timeout=cut_grace)
+            return False, True
+        if time.monotonic() >= deadline:
+            terminate_tree(process)
+            return True, False
     return False, False
 
 
