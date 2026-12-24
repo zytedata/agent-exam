@@ -4,10 +4,10 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ...clock import epoch_seconds
 from ...errors import FrameworkError
 from ...mcp import canonical_tool_server, join_canonical_tool_name
 from ...schemas import (
@@ -369,7 +369,7 @@ def _session_trajectory(events: list[dict]) -> list[Turn]:
             continue
         event_type = event.get("type")
         payload_type = payload.get("type")
-        ts = _session_ts(event)
+        ts = epoch_seconds(event.get("timestamp"))
 
         if event_type == "event_msg" and payload_type == "task_started":
             started_at = payload.get("started_at")
@@ -919,16 +919,6 @@ def _session_metrics(events: list[dict], path: Path) -> _SessionMetrics:
         if last:
             metrics.peak_context = max(metrics.peak_context, _context_from_usage(last))
     return metrics
-
-
-def _session_ts(event: dict) -> float | None:
-    ts = event.get("timestamp")
-    if not isinstance(ts, str):
-        return None
-    try:
-        return datetime.fromisoformat(ts).timestamp()
-    except ValueError:
-        return None
 
 
 def _extract_stream_skill_invocations(
