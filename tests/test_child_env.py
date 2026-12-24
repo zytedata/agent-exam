@@ -31,6 +31,14 @@ def test_strips_framework_python_env():
     assert env["HOME"] == "/home/dev"
 
 
+def test_strips_the_directory_agent_exam_runs_in():
+    """The attempt has one of its own, which is not to look like an eval."""
+    env = build_child_env(base=_base(PWD="/repo", OLDPWD="/repo/evals"))
+
+    assert "PWD" not in env
+    assert "OLDPWD" not in env
+
+
 def test_removes_framework_venv_bin_from_path():
     env = build_child_env(base=_base())
 

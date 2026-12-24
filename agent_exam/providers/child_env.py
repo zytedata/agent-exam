@@ -13,12 +13,15 @@ _LEAKED_VARS = (
     "UV_RUN_RECURSION_DEPTH",
     "PYTHONPATH",
     "PYTHONHOME",
+    "PWD",
+    "OLDPWD",
 )
 """Variables removed from the harness subprocess environment.
 
 ``UV_RUN_RECURSION_DEPTH`` is uv's own nested-``uv run`` guard — inherited from
 the ``uv run agent-exam`` that started the framework, it makes the agent's first
-``uv run`` look like a nested one."""
+``uv run`` look like a nested one. ``PWD`` and ``OLDPWD`` name the directory
+agent-exam was started from, not the attempt's."""
 
 
 def _strip_venv_from_path(path: str, venv: str | None) -> str:

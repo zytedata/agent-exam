@@ -21,6 +21,13 @@ Harnesses sit behind a `Provider` adapter (`claude_code`, `codex_cli`,
 `copilot_cli`, `opencode`, plus `dummy` for testing the runner without an LLM).
 Everything above the adapter — assertions, scoring, reports — works on the
 normalized `RunResult`, so a new harness is an adapter, not a core change.
+Register it in `PROVIDERS` (`providers/__init__.py`), and run its CLI through
+`providers/cli_run.py`, which owns the subprocess: feeding stdin, draining
+output, timeouts, cutting trigger runs short, killing leftovers.
+
+An error raised out of an attempt is that attempt's own and is reported as its
+outcome. Only a `RunError` (`errors.py`) ends the run, so raise one just for
+what every other attempt would hit too.
 
 Skills are staged hermetically into each attempt's working directory, which is
 an opaque temp path so nothing in it tips the agent off that it is being

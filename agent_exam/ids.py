@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -25,29 +26,42 @@ def new_run_id(runs_dir: Path, now: datetime | None = None) -> str:
     return candidate
 
 
+def chronological(name: str) -> tuple[str, int]:
+    """Sort key for run ids and report names: the timestamp, then the `-2`,
+    `-3`, ... told apart by number, so that `-10` comes after `-9`.
+    """
+    match = re.fullmatch(r"(.*\d{4}-\d{2}-\d{2}-\d+)-(\d+)", name)
+    return (match[1], int(match[2])) if match else (name, 1)
+
+
 def list_run_ids(runs_dir: Path) -> list[str]:
+    """Every run directory, oldest first."""
     if not runs_dir.is_dir():
         return []
     ids = [
         p.name for p in runs_dir.iterdir() if p.is_dir() and p.name.startswith("run-")
     ]
-    ids.sort()
-    return ids
+    return sorted(ids, key=chronological)
 
 
 def resolve_run_id(runs_dir: Path, spec: str) -> str:
-    """Resolve `latest`, `prev`, or an explicit run id against runs_dir."""
+    """Resolve `latest`, `prev`, or an explicit run id against runs_dir.
+
+    The aliases pass over a run without a run.json, of which there is nothing
+    to show.
+    """
     ids = list_run_ids(runs_dir)
-    if spec == "latest":
-        if not ids:
+    if spec in ("latest", "prev"):
+        recorded = [i for i in ids if (runs_dir / i / "run.json").exists()]
+        if not recorded:
             raise UsageError(
                 f"no runs found in {runs_dir}. Try 'uv run agent-exam <suite>' first."
             )
-        return ids[-1]
-    if spec == "prev":
-        if len(ids) < 2:
+        if spec == "latest":
+            return recorded[-1]
+        if len(recorded) < 2:
             raise UsageError("no previous run (need at least 2 runs in evals/runs/).")
-        return ids[-2]
+        return recorded[-2]
     if spec in ids:
         return spec
     if not ids:

@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-import yaml
 from pydantic import (
+    BeforeValidator,
     Field,
     PrivateAttr,
     StringConstraints,
@@ -17,6 +17,12 @@ from pydantic import (
 )
 
 from ._models import _StrictModel, render_validation_error
+from ._validate import (
+    load_yaml_mapping,
+    reject_misnamed,
+    reject_unknown_keys,
+    require_str,
+)
 from .errors import UsageError
 
 DEFAULT_EVALS_DIR = "evals"
@@ -66,14 +72,14 @@ class ProviderConfig(_StrictModel):
     permission_mode: str | None = None
     # Names of Claude Code plugins whose presence in the agent session
     # would invalidate eval results — typically a plugin that ships the
-    # same skills this repo stages via `skills_dirs`. Claude Code loads
-    # user-enabled plugins from `~/.claude/settings.json` additively, so
-    # `<plugin>:<skill>` would load alongside our staged `<skill>` and
-    # `--without-skill` exclusion couldn't touch it. The runner warns at
-    # run start if any blocked plugin is enabled; doctor's probe check
-    # warns if one actually appears in the loaded skill listing.
+    # same skills this repo stages via `skills_dirs`: its `<plugin>:<skill>`
+    # would load alongside our staged `<skill>`, where `--without-skill`
+    # can't touch it. Runs use `--setting-sources project,local`, so the
+    # plugins enabled in `~/.claude/settings.json` don't load; doctor's probe
+    # check warns if one appears in the loaded skill listing all the same.
     blocked_plugins: list[str] = Field(default_factory=list)
-    # OpenCode-specific: run with --pure by default (disables external plugins).
+    # OpenCode-specific: keep the user's own config, plugins, instructions and
+    # skills out of runs.
     pure: bool = True
     # Codex CLI-specific: extra paths the workspace-write sandbox may write
     # to (`sandbox_workspace_write.writable_roots`). Codex expands `~`.
@@ -159,6 +165,17 @@ class McpOAuth(_StrictModel):
         return self
 
 
+def _reject_bare_oauth(value: Any) -> Any:
+    if value is None:
+        raise ValueError("is empty; write `oauth: {}` for the browser login")
+    return value
+
+
+_OAuthBlock = Annotated[McpOAuth | None, BeforeValidator(_reject_bare_oauth)]
+"""The `oauth:` of a server. YAML reads the key with nothing after it as null,
+which would leave the server without the credentials it was meant to get."""
+
+
 class McpStdioServer(_StrictModel):
     """A stdio MCP server entry under `mcp_servers:`, in the standard MCP
     JSON shape — so a server block can be copy-pasted from its README.
@@ -168,7 +185,7 @@ class McpStdioServer(_StrictModel):
     command: str
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    oauth: McpOAuth | None = None
+    oauth: _OAuthBlock = None
 
     @field_validator("oauth")
     @classmethod
@@ -191,7 +208,7 @@ class McpHttpServer(_StrictModel):
     type: Literal["http", "sse"] = "http"
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
-    oauth: McpOAuth | None = None
+    oauth: _OAuthBlock = None
 
 
 McpServerConfig = McpStdioServer | McpHttpServer
@@ -223,7 +240,9 @@ class Config(_StrictModel):
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
     default_task_timeout_seconds: int = DEFAULT_TASK_TIMEOUT
-    concurrency_groups: dict[str, int] = Field(default_factory=dict)
+    concurrency_groups: dict[str, Annotated[int, Field(ge=1)]] = Field(
+        default_factory=dict
+    )
     # Every tag a suite or task may wear. Undeclared tags are a validation
     # error, so a typo can't silently exclude nothing — or everything.
     tags: dict[str, TagConfig] = Field(default_factory=dict)
@@ -289,25 +308,23 @@ def _read_pyproject_section(project_root: Path) -> dict:
     pyproject = project_root / "pyproject.toml"
     if not pyproject.exists():
         return {}
-    with pyproject.open("rb") as fh:
-        data = tomllib.load(fh)
-    return data.get("tool", {}).get("agent-exam", {})
+    try:
+        with pyproject.open("rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        raise UsageError(f"{pyproject}: not valid TOML: {exc}") from exc
+    section = data.get("tool", {}).get("agent-exam", {})
+    label = f"{pyproject}: [tool.agent-exam]"
+    reject_unknown_keys(section, ("evals_dir", "pre_run_hook"), label=label)
+    for key, value in section.items():
+        require_str(value, f"{label}: {key}")
+    return section
 
 
-def _read_evals_yaml(evals_dir: Path) -> dict:
-    cfg_path = evals_dir / "config.yaml"
-    if not cfg_path.exists():
-        return {}
-    with cfg_path.open() as fh:
-        return yaml.safe_load(fh) or {}
-
-
-def _read_evals_local_yaml(evals_dir: Path) -> dict:
-    cfg_path = evals_dir / "config.local.yaml"
-    if not cfg_path.exists():
-        return {}
-    with cfg_path.open() as fh:
-        return yaml.safe_load(fh) or {}
+def _read_evals_yaml(evals_dir: Path, name: str) -> dict:
+    cfg_path = evals_dir / name
+    reject_misnamed(cfg_path.with_suffix(".yml"), name)
+    return load_yaml_mapping(cfg_path, "config") if cfg_path.exists() else {}
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -351,8 +368,8 @@ def load_config(project_root: Path | None = None) -> Config:
     project_root = project_root or find_project_root()
     pyproject_section = _read_pyproject_section(project_root)
     evals_dir = project_root / pyproject_section.get("evals_dir", DEFAULT_EVALS_DIR)
-    local_raw = _read_evals_local_yaml(evals_dir)
-    raw = _deep_merge(_read_evals_yaml(evals_dir), local_raw)
+    local_raw = _read_evals_yaml(evals_dir, "config.local.yaml")
+    raw = _deep_merge(_read_evals_yaml(evals_dir, "config.yaml"), local_raw)
 
     # Resolve relative skills_dirs paths before validation — pydantic's
     # `Path` field has no concept of project_root.
@@ -377,6 +394,14 @@ def load_config(project_root: Path | None = None) -> Config:
         cfg = Config.model_validate(raw)
     except ValidationError as exc:
         raise UsageError(render_validation_error(str(config_path), exc)) from exc
+
+    # Here rather than in the model, since the registry is above it in the
+    # import graph.
+    from .providers import PROVIDERS
+
+    reject_unknown_keys(
+        cfg.providers, PROVIDERS, label=f"{config_path}: providers", noun="harness"
+    )
 
     cfg._skills_dirs_locked = "skills_dirs" in local_raw
     return cfg

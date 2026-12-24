@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
+from agent_exam.config import ProviderConfig
 from agent_exam.providers.opencode.provider import OpenCodeProvider
+
+
+@pytest.fixture(autouse=True)
+def _no_config_of_the_developer(monkeypatch):
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+
 
 # --- get_global_skills ------------------------------------------------------
 
@@ -43,6 +55,29 @@ def test_global_skills_discovers_skills(tmp_path, monkeypatch):
     assert sorted(skills) == ["other-skill", "scrape-codegen"]
 
 
+def test_global_skills_in_every_place_opencode_looks(tmp_path, monkeypatch):
+    dirs = [
+        "home/.agents/skills",
+        "home/.claude/skills",
+        "xdg/opencode/skill",
+        "xdg/opencode/skills",
+    ]
+    for number, path in enumerate(dirs):
+        (tmp_path / path / f"skill-{number}").mkdir(parents=True)
+        (tmp_path / path / f"skill-{number}" / "SKILL.md").write_text("# skill")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    provider = OpenCodeProvider()
+    assert sorted(provider.get_global_skills()) == [
+        f"skill-{number}" for number in range(len(dirs))
+    ]
+    assert provider.get_global_skills(pure=True) == ["skill-0"]
+    # It is instead of the default one.
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "custom"))
+    assert sorted(provider.get_global_skills()) == ["skill-0", "skill-1"]
+
+
 # --- preflight global-skills check ------------------------------------------
 
 
@@ -51,7 +86,7 @@ def _run_preflight_check(monkeypatch, tmp_path, global_skills, cfg=None):
     return the global-skills CheckResult."""
 
     home = tmp_path / "home"
-    opencode_dir = home / ".config" / "opencode" / "skills"
+    opencode_dir = home / ".agents" / "skills"
     opencode_dir.mkdir(parents=True)
     for name in global_skills:
         (opencode_dir / name).mkdir()
@@ -61,7 +96,7 @@ def _run_preflight_check(monkeypatch, tmp_path, global_skills, cfg=None):
     def fake_run(*a, **kw):
         class _Out:
             returncode = 0
-            stdout = "opencode 1.0.0"
+            stdout = "opencode v2.6.7\n"
             stderr = ""
 
         return _Out()
@@ -71,7 +106,7 @@ def _run_preflight_check(monkeypatch, tmp_path, global_skills, cfg=None):
             def execute(self, *a, **kw):
                 class _Cur:
                     def fetchall(self):
-                        return [("session",), ("message",), ("part",)]
+                        return [("session_message",), ("session_part",)]
 
                 return _Cur()
 
@@ -104,12 +139,11 @@ def test_preflight_global_skills_clash_with_staged(monkeypatch, tmp_path):
     (staged_dir / "scrape-codegen").mkdir()
     (staged_dir / "scrape-codegen" / "SKILL.md").write_text("# staged")
 
-    class FakeCfg:
-        skills_dirs = [staged_dir]
-
-    result = _run_preflight_check(
-        monkeypatch, tmp_path, ["scrape-codegen"], cfg=FakeCfg()
+    cfg = SimpleNamespace(
+        skills_dirs=[staged_dir], provider=lambda name: ProviderConfig()
     )
+
+    result = _run_preflight_check(monkeypatch, tmp_path, ["scrape-codegen"], cfg=cfg)
     assert result.status == "WARN"
     assert "scrape-codegen" in result.hint
     assert "clash" in result.hint
@@ -122,36 +156,26 @@ def test_preflight_global_skills_no_clash(monkeypatch, tmp_path):
     (staged_dir / "scrape-codegen").mkdir()
     (staged_dir / "scrape-codegen" / "SKILL.md").write_text("# staged")
 
-    class FakeCfg:
-        skills_dirs = [staged_dir]
-
-    result = _run_preflight_check(
-        monkeypatch, tmp_path, ["personal-note"], cfg=FakeCfg()
+    cfg = SimpleNamespace(
+        skills_dirs=[staged_dir], provider=lambda name: ProviderConfig()
     )
+
+    result = _run_preflight_check(monkeypatch, tmp_path, ["personal-note"], cfg=cfg)
     assert result.status == "OK"
     assert "none clash" in result.hint
 
 
-def test_preflight_global_skills_checks_both_paths(monkeypatch, tmp_path):
-    """Skills in ~/.claude/skills/ are also discovered by OpenCode."""
-    home = tmp_path / "home"
-    claude_dir = home / ".claude" / "skills"
-    claude_dir.mkdir(parents=True)
-    (claude_dir / "scrape-codegen").mkdir()
-    (claude_dir / "scrape-codegen" / "SKILL.md").write_text("# global")
-    monkeypatch.setenv("HOME", str(home))
-
-    staged_dir = tmp_path / "staged"
-    staged_dir.mkdir()
-    (staged_dir / "scrape-codegen").mkdir()
-    (staged_dir / "scrape-codegen" / "SKILL.md").write_text("# staged")
-
-    class FakeCfg:
-        skills_dirs = [staged_dir]
-
-    _run_preflight_check(monkeypatch, tmp_path, [], cfg=FakeCfg())
-    # Note: _run_preflight_check puts skills in opencode dir by default,
-    # but we need to test the claude dir. Let's test get_global_skills directly.
-    provider = OpenCodeProvider()
-    skills = provider.get_global_skills()
-    assert skills == ["scrape-codegen"]
+@pytest.mark.parametrize(
+    ("version", "status"), [("1.17.18", "FAIL"), ("opencode v2.6.7", "OK")]
+)
+def test_preflight_wants_a_version_whose_sessions_it_can_read(
+    monkeypatch, tmp_path, version, status
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=version + "\n"),
+    )
+    result = OpenCodeProvider().preflight()[0]
+    assert (result.name, result.status) == ("opencode binary", status)
+    assert version in result.hint

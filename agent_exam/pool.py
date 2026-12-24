@@ -6,33 +6,47 @@ trajectory.json + cwd/, and returns an `AttemptOutcome` back to the parent.
 Scoring (including judge dispatch) runs on the parent so judge-cache access
 is single-threaded and picklability of the judge context is a non-issue.
 
-Concurrency groups are implemented via `multiprocessing.Manager().Semaphore`
-proxies passed to workers through the pool initializer, which also hands over
-the run's staged MCP configs and its OAuth token cache.
+What every attempt of a run has in common reaches the workers through the pool
+initializer: the `_RunContext`, the staged MCP configs, and the
+`multiprocessing.Manager()` proxies behind the concurrency groups and the
+OAuth token cache.
 """
 
 from __future__ import annotations
 
+import contextlib
 import multiprocessing as mp
+import os
 import shutil
+import signal
 import sys
+import threading
 import uuid
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .errors import AgentExamError, ProviderTimeout, UsageError
+from .artifacts import RunPaths
+from .clock import utc_now_iso
+from .config import Config
+from .errors import FrameworkError, ProviderTimeout, RunError, UsageError
 from .mcp import (
     connection_check,
+    held_tokens,
     is_mcp_tool,
     is_mcp_tool_target,
     oauth_servers,
+    renew_tokens,
     token_lifetimes,
     use_token_cache,
 )
 from .providers import get_provider
+from .providers.cli_run import stop_running_harnesses
+from .providers.process_utils import INTERRUPT_GRACE, end_worker
+from .ratelimit import with_retries
 from .schemas import RunResult
 from .serde import to_json_dict, write_json
 from .tasks import _FIXTURE_EMPTY_DIR_MARKERS, Task
@@ -40,19 +54,74 @@ from .trajectory_walk import iter_tool_calls
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from multiprocessing.process import BaseProcess
 
-    from .artifacts import RunPaths
-    from .config import Config
-
-_WORKER_SEMAPHORES: dict[str, object] | None = None
+    from .providers.base import Provider
 
 
-def _init_worker(shared: dict[str, object], mcp_staging: dict[tuple, dict]) -> None:
-    global _WORKER_SEMAPHORES  # noqa: PLW0603 -- process-pool initializer
-    _WORKER_SEMAPHORES = shared.get("semaphores") or {}
+@dataclass(frozen=True)
+class _RunContext:
+    """What is the same for every attempt of a run."""
+
+    cfg: Config
+    provider_name: str
+    model: str
+    paths: RunPaths
+    run_tmp_root: Path
+    skills_to_exclude: frozenset[str]
+    shared_cwd: Path | None
+    """The working directory of the tasks that share one, see `shares_cwd`."""
+
+
+# Set in the pool workers only.
+_WORKER_RUN: _RunContext | None = None
+_WORKER_SEMAPHORES: dict[str, contextlib.AbstractContextManager] = {}
+
+
+def _init_worker(shared: dict, mcp_staging: dict[tuple, dict]) -> None:
+    _WORKER_SEMAPHORES.update(shared.get("semaphores") or {})
     _MCP_STAGING.update(mcp_staging)
     if "tokens" in shared:
         use_token_cache(shared["tokens"], shared["token_lock"])
+
+
+def _start_worker(
+    run: _RunContext, shared: dict, mcp_staging: dict[tuple, dict]
+) -> None:
+    global _WORKER_RUN  # noqa: PLW0603 -- process-pool initializer
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, _exit_worker)
+    threading.Thread(target=_exit_with_parent, daemon=True).start()
+    _WORKER_RUN = run
+    _init_worker(shared, mcp_staging)
+
+
+def _exit_worker(signum: int, _frame: object, grace: float = INTERRUPT_GRACE) -> None:
+    """End this worker and the harness it runs.
+
+    Not by raising: the pool would take that for the outcome of the attempt,
+    and give the worker another one.
+    """
+    # Ctrl-C reaches the main process too, which then ends its workers with a
+    # SIGTERM. A second Ctrl-C is from a user who does not want to wait.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, partial(_exit_worker, grace=0))
+    stop_running_harnesses(grace)
+    os._exit(128 + signum)
+
+
+def _exit_with_parent() -> None:
+    """End this worker once the main process is gone, even by a SIGKILL.
+
+    The worker would otherwise go on to the attempts already queued for it, and
+    then wait forever for more.
+    """
+    parent = mp.parent_process()
+    # Without a way to interrupt the main thread, on Windows, it would start
+    # the next attempt while this one is being stopped.
+    if parent is not None and hasattr(signal, "pthread_kill"):
+        parent.join()
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
 
 
 @dataclass
@@ -147,37 +216,49 @@ def _mirror_cwd(src: Path, dst: Path) -> None:
     so that `src` under the run-tmp root can be cleaned up wholesale when
     the run finishes.
 
+    A symlink to something in `src` stays one, relative so that it holds in
+    the archive: following it would copy a venv's `lib64` twice, and packages
+    that link to each other forever. What lies outside of `src` is copied,
+    down to the next symlink to a directory.
+
     Skill-discovery directories (``.opencode/skills``, ``.claude/skills``,
     ``.github/skills``, ``.agents/skills``) are skipped so archives stay
-    small — the symlinks would otherwise be resolved and all skill files
-    copied into every attempt's archive.
+    small.
     """
+    root = src.resolve()
+    links: dict[Path, Path] = {}
 
-    def _ignore_skills(directory: str, contents: list[str]) -> set[str]:
+    def _ignore(directory: str, contents: list[str]) -> set[str]:
+        parent = Path(directory)
         # Only prune the `skills` subdir of a top-level discovery dir —
         # not the whole dir at any depth — so fixture/agent content that
         # happens to live under e.g. `.agents/` (for anything other than
         # `.agents/skills`) still gets archived.
-        if (
-            Path(directory).parent != src
-            or Path(directory).name not in _SKILL_DISCOVERY_DIRS
-        ):
-            return set()
-        return {"skills"} & set(contents)
+        ignored = set()
+        if parent.parent == src and parent.name in _SKILL_DISCOVERY_DIRS:
+            ignored.add("skills")
+        for path in (parent / name for name in contents if name not in ignored):
+            if not path.is_symlink():
+                continue
+            if not path.exists():
+                # A killed agent (and the children that outlive its timeout)
+                # can leave half-written trees behind.
+                ignored.add(path.name)
+                continue
+            target = path.resolve()
+            if target.is_relative_to(root):
+                ignored.add(path.name)
+                links[dst / path.relative_to(src)] = dst / target.relative_to(root)
+            elif target.is_dir() and not parent.resolve().is_relative_to(root):
+                ignored.add(path.name)
+        return ignored
 
     if dst.exists():
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    # A killed agent (and the children that outlive its timeout) can leave
-    # half-written trees behind, so dereferencing a symlink whose target
-    # never appeared must not abort the archive.
-    shutil.copytree(
-        src,
-        dst,
-        symlinks=False,
-        ignore=_ignore_skills,
-        ignore_dangling_symlinks=True,
-    )
+    shutil.copytree(src, dst, ignore=_ignore)
+    for link, target in links.items():
+        link.symlink_to(os.path.relpath(target, link.parent))
 
 
 # Staged MCP configs by (provider, run tmp root, server set). The parent
@@ -229,17 +310,16 @@ def forget_mcp_staging(run_tmp_root: Path) -> None:
 
 
 def _stage_mcp(
-    cfg: Config, plan: PoolPlan, run_tmp_root: Path, provider_name: str
+    provider: Provider, cfg: Config, plan: PoolPlan, run_tmp_root: Path
 ) -> dict[tuple, dict]:
     """Stage the MCP config of every server set *plan* attaches, and return
     the `_MCP_STAGING` entries for *run_tmp_root*.
 
     Running here rather than in the workers keeps a server nobody can resolve
-    to one failure, mints the run's first OAuth token into the cache the
-    workers go on to share, and renders the config of every set without one
-    exactly once for the whole run.
+    to one failure, mints the OAuth tokens the workers start out with, and
+    renders the config of every set without one exactly once for the whole
+    run.
     """
-    provider = get_provider(provider_name)
     for task in plan.tasks:
         _mcp_options(provider, run_tmp_root, cfg, task.mcp_servers)
     return {key: value for key, value in _MCP_STAGING.items() if key[1] == run_tmp_root}
@@ -299,28 +379,70 @@ def _attempt_timeout(task: Task, cfg: Config) -> int:
     return cfg.default_task_timeout_seconds
 
 
-def _execute_attempt(
-    task: Task,
-    attempt_n: int,
-    cfg: Config,
-    provider_name: str,
-    model: str,
-    paths: RunPaths,
-    attempt_started: str,
-    attempt_finished_writer,
-    run_tmp_root: Path,
-    skills_to_exclude: frozenset[str] = frozenset(),
-) -> AttemptOutcome:
-    """Body of one attempt. Runs in a pool worker (or inline for serial mode).
+def shares_cwd(task: Task) -> bool:
+    """Whether the attempts of *task* run in the one directory of the run's
+    fixtureless skill triggers.
 
-    The attempt's cwd lives under `run_tmp_root` (an ephemeral `/tmp/...`
-    dir) so the path Claude sees doesn't leak "evals/runs/..." into the
-    agent's context. After the provider returns, we mirror the
-    end-of-attempt cwd into the archive under `paths.attempt_cwd(...)` for
-    scoring + inspection.
+    Such an agent is killed within seconds (first skill fire / non-Skill tool /
+    message_stop), before it has time to write meaningful state. The path of
+    its working directory is a part of the system prompt, so a shared one gives
+    all of them an identical prompt prefix, the API's prompt cache hits, and
+    the input cost of the suite drops sharply.
+
+    A fixture has to be fresh for every attempt, and a tool trigger lets the
+    agent work until it reaches for the tool, so those get a directory each and
+    forfeit the cache win.
     """
-    provider = get_provider(provider_name)
-    provider_cfg = cfg.provider(provider_name)
+    return task.kind == "trigger" and not task.fixture and not task.target_tool
+
+
+def _new_cwd(run_tmp_root: Path) -> Path:
+    """An unused working directory path — opaque, with no "evals/runs", no
+    "attempt" and no suite name in it to tip the agent off that it's under
+    evaluation."""
+    return run_tmp_root / uuid.uuid4().hex[:12]
+
+
+def _stage_shared_cwd(
+    provider: Provider,
+    cfg: Config,
+    plan: PoolPlan,
+    run_tmp_root: Path,
+    skills_to_exclude: frozenset[str],
+) -> Path | None:
+    """Stage the directory shared by the tasks of *plan* that `shares_cwd`.
+
+    Once for the run, since an attempt staging it again would rewrite the
+    skills while its siblings read them.
+    """
+    if not any(shares_cwd(task) for task in plan.tasks):
+        return None
+    cwd = _new_cwd(run_tmp_root)
+    cwd.mkdir()
+    provider.stage_run_env(cwd, cfg, skills_to_exclude=skills_to_exclude)
+    return cwd
+
+
+def _stage_cwd(run: _RunContext, provider: Provider, task: Task) -> Path:
+    """The working directory for one session of *task*, ready to use.
+
+    Skills go into it rather than into a parent directory. This matches how
+    real users set up project-specific skills and avoids permission issues
+    (e.g. OpenCode's external_directory checks) that block access to
+    parent-dir skills.
+    """
+    if shares_cwd(task):
+        assert run.shared_cwd is not None
+        return run.shared_cwd
+    cwd = _new_cwd(run.run_tmp_root)
+    _stage_attempt_cwd(task, run.cfg.evals_dir, cwd)
+    provider.stage_run_env(cwd, run.cfg, skills_to_exclude=run.skills_to_exclude)
+    return cwd
+
+
+def _provider_options(run: _RunContext, provider: Provider, task: Task) -> dict:
+    """The options *provider* runs *task* with, short of its MCP servers."""
+    provider_cfg = run.cfg.provider(run.provider_name)
     provider_options: dict = {
         "extra_args": list(provider_cfg.extra_args),
         "env_overrides": dict(task.env),
@@ -331,7 +453,7 @@ def _execute_attempt(
     # options. Pool stays provider-agnostic for the dict assembly.
     provider_options.update(
         provider.task_options(
-            task.provider_configs.get(provider_name), provider_cfg, task.kind
+            task.provider_configs.get(run.provider_name), provider_cfg, task.kind
         )
     )
     if task.target_skill:
@@ -345,111 +467,131 @@ def _execute_attempt(
         # has no such shortcut and settles when the turn ends. See
         # stream_parser.negative_trigger_mode.
         provider_options["negative_trigger"] = True
+    return provider_options
 
-    # Runtime cwd is ephemeral and opaquely-named — no "evals/runs",
-    # no "attempt", no suite name — so nothing in the cwd path tips the
-    # agent off that it's under evaluation.
-    #
-    # Fixtureless triggers share a single cwd across attempts: nothing
-    # is staged and the agent gets killed within seconds (first skill
-    # fire / non-Skill tool / message_stop) before it has time to
-    # write meaningful state. Shared cwd path means an identical
-    # system prompt prefix across attempts, so the API's prompt cache
-    # hits and input cost drops sharply for the suite.
-    #
-    # Fixtured triggers can't share cwd: attempt 2+ would see leftover
-    # state from attempt 1. They take the execute path (per-attempt
-    # uuid cwd + fresh fixture copy) and forfeit the cache win.
-    trigger_shares_cwd = task.kind == "trigger" and not task.fixture
-    if trigger_shares_cwd:
-        runtime_cwd = run_tmp_root / "triggers"
-        runtime_cwd.mkdir(parents=True, exist_ok=True)
-    else:
-        runtime_cwd = run_tmp_root / uuid.uuid4().hex[:12]
-        _stage_attempt_cwd(task, cfg.evals_dir, runtime_cwd)
 
-    # Stage skills into the attempt cwd so the agent discovers them at
-    # the project root (cwd) rather than in a parent directory. This
-    # matches how real users set up project-specific skills and avoids
-    # permission issues (e.g. OpenCode's external_directory checks) that
-    # block access to parent-dir skills.
-    provider.stage_run_env(runtime_cwd, cfg, skills_to_exclude=skills_to_exclude)
+@dataclass
+class _Session:
+    """One harness session, run on behalf of an attempt."""
 
-    provider_options.update(_mcp_options(provider, run_tmp_root, cfg, task.mcp_servers))
+    cwd: Path
+    provider_options: dict
+    run_result: RunResult | None
+    error_verdict: str | None
 
-    timeout = _attempt_timeout(task, cfg)
 
-    sem = None
-    if task.concurrency_group and _WORKER_SEMAPHORES is not None:
-        sem = _WORKER_SEMAPHORES.get(task.concurrency_group)
+def _run_session(run: _RunContext, provider: Provider, task: Task) -> _Session:
+    """Stage a session of *task* and run it to its end or its timeout.
 
-    run_result: RunResult | None = None
+    A rate-limited session is retried by calling this again, so that the next
+    one does not start in a directory its predecessor worked in.
+    """
+    cwd = _stage_cwd(run, provider, task)
+    timeout = _attempt_timeout(task, run.cfg)
+    provider_options = _provider_options(run, provider, task)
+    try:
+        renew_tokens(run.cfg, task.mcp_servers, timeout)
+        provider_options.update(
+            _mcp_options(provider, run.run_tmp_root, run.cfg, task.mcp_servers)
+        )
+    except UsageError as exc:
+        # The same servers were attached fine as the run started, so this is
+        # e.g. a token endpoint that is down now, not the configuration.
+        raise FrameworkError(f"cannot attach the MCP servers: {exc}") from exc
+
+    run_result: RunResult | None
     error_verdict: str | None = None
     try:
-        if sem is not None:
-            sem.acquire()
-        try:
-            run_result = provider.invoke(
-                prompt=task.prompt,
-                model=model,
-                cwd=runtime_cwd,
-                provider_options=provider_options,
-                stop_on_first_trigger=task.stop_on_first_trigger,
-                timeout_seconds=timeout,
-            )
-        finally:
-            if sem is not None:
-                sem.release()
+        run_result = provider.invoke(
+            prompt=task.prompt,
+            model=run.model,
+            cwd=cwd,
+            provider_options=provider_options,
+            stop_on_first_trigger=task.stop_on_first_trigger,
+            timeout_seconds=timeout,
+        )
     except ProviderTimeout as exc:
-        error_verdict = "timeout"
         # The provider recovers a trajectory from the killed session
         # when possible; archive it so `show` can surface what the
         # agent was doing when the timeout fired. Verdict stays
         # "timeout" — we just don't throw away the evidence.
         run_result = exc.partial_run_result
-        if _settled_on_timeout(task, run_result):
-            error_verdict = None
+        if not _settled_on_timeout(task, run_result):
+            error_verdict = "timeout"
+    return _Session(cwd, provider_options, run_result, error_verdict)
 
-    # A server that failed to connect — or that the harness never attached
-    # at all — leaves the agent without the tools the task is about, which
-    # grades as a skill failure rather than the setup failure it is.
-    if run_result is not None:
-        connected = connection_check(
-            run_result.mcp_server_status, provider_options.get("mcp_server_names") or ()
-        )
-        if connected.status == "FAIL" and not _target_tool_already_called(
-            task, run_result
-        ):
-            error_verdict = "error"
-            print(
-                f"attempt error {task.suite}::{task.name} "
-                f"attempt-{attempt_n}: MCP servers {connected.hint}",
-                file=sys.stderr,
-            )
 
-    attempt_finished = attempt_finished_writer()
+def _lacked_mcp_servers(task: Task, attempt_n: int, session: _Session) -> bool:
+    """Whether the agent worked without a server it was meant to have.
 
-    # Mirror the end-of-attempt cwd into the archive (for scoring assertions
-    # and `agent-exam show` inspection). Always — even on timeout, the cwd
-    # may hold partial output worth keeping.
-    #
-    # Fixtureless triggers share one cwd across attempts and the agent gets
-    # killed before doing meaningful filesystem work — every per-attempt
-    # mirror would either be empty or identical to its siblings, so we skip
-    # the copy and just create an empty archive dir for any code that
-    # expects the path to exist. Fixtured triggers use per-attempt cwds
-    # and get the normal mirror.
-    archive_cwd = paths.attempt_cwd(task.suite, task.name, attempt_n)
-    if trigger_shares_cwd or not runtime_cwd.is_dir():
+    A server that failed to connect — or that the harness never attached
+    at all — leaves the agent without the tools the task is about, which
+    grades as a skill failure rather than the setup failure it is.
+    """
+    run_result = session.run_result
+    if run_result is None:
+        return False
+    connected = connection_check(
+        run_result.mcp_server_status,
+        session.provider_options.get("mcp_server_names") or (),
+    )
+    if connected.status != "FAIL" or _target_tool_already_called(task, run_result):
+        return False
+    print(
+        f"attempt error {task.suite}::{task.name} "
+        f"attempt-{attempt_n}: MCP servers {connected.hint}",
+        file=sys.stderr,
+    )
+    return True
+
+
+def _archive_cwd(task: Task, runtime_cwd: Path, archive_cwd: Path) -> None:
+    """Mirror the end-of-attempt cwd into the archive (for scoring assertions
+    and `agent-exam show` inspection). Always — even on timeout, the cwd
+    may hold partial output worth keeping.
+
+    Not a shared one: every copy would either be empty or identical to its
+    siblings, so an empty directory stands in for any code that expects the
+    path to exist.
+    """
+    if shares_cwd(task) or not runtime_cwd.is_dir():
         archive_cwd.mkdir(parents=True, exist_ok=True)
-    else:
-        try:
-            _mirror_cwd(runtime_cwd, archive_cwd)
-        except OSError as exc:
-            # A partial archive costs one attempt's evidence; letting the
-            # error escape costs every attempt still queued behind it.
-            print(f"archiving cwd failed for {archive_cwd}: {exc}", file=sys.stderr)
-            archive_cwd.mkdir(parents=True, exist_ok=True)
+        return
+    try:
+        _mirror_cwd(runtime_cwd, archive_cwd)
+    except OSError as exc:
+        # A partial archive is some evidence; an attempt that errors is none.
+        print(f"archiving cwd failed for {archive_cwd}: {exc}", file=sys.stderr)
+        archive_cwd.mkdir(parents=True, exist_ok=True)
+
+
+def _execute_attempt(run: _RunContext, task: Task, attempt_n: int) -> AttemptOutcome:
+    """Body of one attempt. Runs in a pool worker (or inline for serial mode).
+
+    The attempt's cwd lives under `run_tmp_root` (an ephemeral `/tmp/...`
+    dir) so the path Claude sees doesn't leak "evals/runs/..." into the
+    agent's context. After the provider returns, we mirror the
+    end-of-attempt cwd into the archive under `paths.attempt_cwd(...)` for
+    scoring + inspection.
+    """
+    paths = run.paths
+    provider_name, model = run.provider_name, run.model
+    provider = get_provider(provider_name)
+    group = _WORKER_SEMAPHORES.get(
+        task.concurrency_group or "", contextlib.nullcontext()
+    )
+    with group:
+        attempt_started = utc_now_iso()
+        session = with_retries(partial(_run_session, run, provider, task))
+    attempt_finished = utc_now_iso()
+
+    provider_options, run_result = session.provider_options, session.run_result
+    error_verdict = session.error_verdict
+    if _lacked_mcp_servers(task, attempt_n, session):
+        error_verdict = "error"
+
+    archive_cwd = paths.attempt_cwd(task.suite, task.name, attempt_n)
+    _archive_cwd(task, session.cwd, archive_cwd)
 
     # Copy raw NDJSON stream from tmp root to archive tree.
     raw_path = run_result.raw_transcript_path if run_result is not None else None
@@ -467,6 +609,8 @@ def _execute_attempt(
                 "started_at": attempt_started,
                 "finished_at": attempt_finished,
                 "raw_transcript_path": str(raw_path) if raw_path else None,
+                "error_verdict": error_verdict,
+                "prompt": task.prompt,
                 "metrics": to_json_dict(run_result.metrics),
                 # Names this attempt attached, against the connection status
                 # the harness announced for them.
@@ -491,33 +635,30 @@ def _execute_attempt(
     )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _worker_entry(
-    task: Task,
-    attempt_n: int,
-    cfg: Config,
-    provider_name: str,
-    model: str,
-    paths: RunPaths,
-    attempt_started: str,
-    run_tmp_root: Path,
-    skills_to_exclude: frozenset[str] = frozenset(),
+def _outcome_of(
+    attempt: Callable[[], AttemptOutcome], task: Task, attempt_n: int, paths: RunPaths
 ) -> AttemptOutcome:
-    return _execute_attempt(
-        task,
-        attempt_n,
-        cfg,
-        provider_name,
-        model,
-        paths,
-        attempt_started,
-        _utc_now_iso,
-        run_tmp_root,
-        skills_to_exclude,
-    )
+    """The outcome *attempt* returns, or an `error` one if it raises.
+
+    What concerns the whole run rather than this attempt is raised on.
+    """
+    try:
+        return attempt()
+    except (RunError, BrokenProcessPool):
+        raise
+    except Exception as exc:
+        print(
+            f"attempt error {task.suite}::{task.name} attempt-{attempt_n}: {exc!r}",
+            file=sys.stderr,
+        )
+        return AttemptOutcome(
+            suite=task.suite,
+            task_name=task.name,
+            attempt_n=attempt_n,
+            attempt_cwd=paths.attempt_cwd(task.suite, task.name, attempt_n),
+            run_result=None,
+            error_verdict="error",
+        )
 
 
 @dataclass
@@ -536,35 +677,15 @@ class PoolPlan:
     # unique fixture state.
     serial_within_task: bool = False
 
-
-def _build_shared(cfg: Config, plan: PoolPlan, *, tokens: bool) -> dict[str, object]:
-    """Create the manager proxies the pool's workers share: a Semaphore per
-    concurrency group actually used, and, when *tokens*, the OAuth token
-    cache with the lock that serializes minting into it.
-
-    Returns an empty dict (and skips Manager startup) when the plan needs
-    neither — keeps the simple serial path free of manager overhead.
-    """
-    groups_used = {t.concurrency_group for t in plan.tasks if t.concurrency_group}
-    if not groups_used and not tokens:
-        return {}
-    manager = mp.Manager()
-    semaphores: dict[str, object] = {}
-    for name in groups_used:
-        limit = cfg.concurrency_groups.get(name)
-        if limit is None:
-            raise UsageError(
-                f"task tags concurrency_group: {name!r} but it's not declared "
-                f"in config.yaml's concurrency_groups"
-            )
-        semaphores[name] = manager.Semaphore(int(limit))
-    shared: dict[str, object] = {"semaphores": semaphores}
-    if tokens:
-        shared["tokens"] = manager.dict()
-        shared["token_lock"] = manager.Lock()
-    # Keep the manager alive by attaching it to the dict under a reserved key.
-    shared["__manager__"] = manager
-    return shared
+    def batches(self) -> list[list[tuple[Task, int]]]:
+        """The attempts to dispatch at once, in order."""
+        attempts = range(1, self.attempts_per_task + 1)
+        if not self.serial_within_task:
+            return [[(task, n) for task in self.tasks for n in attempts]]
+        return [
+            [(task, 1) for task in self.tasks],
+            [(task, n) for task in self.tasks for n in attempts[1:]],
+        ]
 
 
 def run_plan(
@@ -574,7 +695,7 @@ def run_plan(
     provider_name: str,
     model: str,
     paths: RunPaths,
-    on_attempt_start: Callable[[Task, int], None] | None = None,
+    on_attempt_start: Callable[[Task, int], None] = lambda task, attempt_n: None,
     skills_to_exclude: frozenset[str] = frozenset(),
 ) -> Iterator[AttemptOutcome]:
     """Execute every (task, attempt) in `plan`, yielding outcomes as they finish.
@@ -584,119 +705,146 @@ def run_plan(
     `on_attempt_start` fires from the parent just before each attempt is
     dispatched — used to stream progress so long-running attempts don't look
     hung.
+
+    A `RunError` ends the run: every attempt still going is stopped, and the
+    error is raised once the outcomes already in have been yielded. Closing
+    the generator stops them just the same.
     """
+    provider = get_provider(provider_name)
     oauth = {
         name for task in plan.tasks for name in oauth_servers(cfg, task.mcp_servers)
     }
-    shared = _build_shared(cfg, plan, tokens=bool(oauth) and plan.n_parallel > 1)
-    if "tokens" in shared:
-        # Installed before the staging below mints the run's first token, so
-        # that the workers start from that one instead of each minting again.
-        use_token_cache(shared["tokens"], shared["token_lock"])
-    mcp_staging = _stage_mcp(cfg, plan, run_tmp_root, provider_name)
+    mcp_staging = _stage_mcp(provider, cfg, plan, run_tmp_root)
     _warn_short_lived_tokens(cfg, plan, oauth)
-
-    def _announce(task: Task, attempt_n: int) -> None:
-        if on_attempt_start is not None:
-            on_attempt_start(task, attempt_n)
-
-    if plan.n_parallel <= 1:
-        for task in plan.tasks:
-            for attempt_n in range(1, plan.attempts_per_task + 1):
-                _announce(task, attempt_n)
-                yield _execute_attempt(
-                    task,
-                    attempt_n,
-                    cfg,
-                    provider_name,
-                    model,
-                    paths,
-                    _utc_now_iso(),
-                    _utc_now_iso,
-                    run_tmp_root,
-                    skills_to_exclude,
-                )
+    run = _RunContext(
+        cfg=cfg,
+        provider_name=provider_name,
+        model=model,
+        paths=paths,
+        run_tmp_root=run_tmp_root,
+        skills_to_exclude=skills_to_exclude,
+        shared_cwd=_stage_shared_cwd(
+            provider, cfg, plan, run_tmp_root, skills_to_exclude
+        ),
+    )
+    if plan.n_parallel > 1:
+        with _shared_state(cfg, plan, tokens=bool(oauth)) as shared:
+            yield from _run_in_pool(run, plan, on_attempt_start, shared, mcp_staging)
         return
+    for batch in plan.batches():
+        for task, attempt_n in batch:
+            on_attempt_start(task, attempt_n)
+            attempt = partial(_execute_attempt, run, task, attempt_n)
+            yield _outcome_of(attempt, task, attempt_n, paths)
 
-    ctx = mp.get_context("spawn")
-    # Filter out the __manager__ sentinel before passing into workers.
-    worker_shared = {k: v for k, v in shared.items() if k != "__manager__"}
 
-    # Warm-then-fan-out dispatch when serial_within_task is on. Only the
-    # first attempt of each task needs to run alone: it pays full input
-    # cost and populates the prompt cache for that task's system-prompt
-    # prefix. Every later attempt hits that warm cache regardless of the
-    # order they run in, so there's no reason to keep them serial with
-    # each other. Batch 1 = attempt-1 of every task; batch 2 = every
-    # remaining attempt (2..K) of every task, all at once. That keeps
-    # the ~serial cost win (one full-price attempt per task, rest
-    # cache-hit) while collapsing wall-clock from K serial batches to 2.
-    if plan.serial_within_task:
-        batches = [
-            [(task, 1) for task in plan.tasks],
-            [
-                (task, n)
-                for task in plan.tasks
-                for n in range(2, plan.attempts_per_task + 1)
-            ],
-        ]
-    else:
-        # All attempts go in one batch — every (task, attempt_n) at once.
-        batches = [
-            [
-                (task, n)
-                for task in plan.tasks
-                for n in range(1, plan.attempts_per_task + 1)
-            ]
-        ]
+@contextlib.contextmanager
+def _shared_state(cfg: Config, plan: PoolPlan, *, tokens: bool) -> Iterator[dict]:
+    """The manager proxies the pool's workers share: a Semaphore per
+    concurrency group actually used, and, when *tokens*, the OAuth token
+    cache with the lock that serializes minting into it.
 
+    Empty (and skips Manager startup) when the plan needs neither.
+    """
+    groups_used = {t.concurrency_group for t in plan.tasks if t.concurrency_group}
+    if not groups_used and not tokens:
+        yield {}
+        return
+    with mp.Manager() as manager:
+        shared: dict[str, object] = {
+            "semaphores": {
+                name: manager.Semaphore(cfg.concurrency_groups[name])
+                for name in groups_used
+            }
+        }
+        if tokens:
+            shared["tokens"] = manager.dict(held_tokens())
+            shared["token_lock"] = manager.Lock()
+        yield shared
+
+
+def _worker_entry(task: Task, attempt_n: int) -> AttemptOutcome:
+    assert _WORKER_RUN is not None
+    return _execute_attempt(_WORKER_RUN, task, attempt_n)
+
+
+@contextlib.contextmanager
+def _signals_ignored() -> Iterator[None]:
+    """Keep a second Ctrl-C from breaking off the wait for the workers, which
+    it leaves running. They get it as well, and hurry up."""
+    handlers = {
+        signum: signal.signal(signum, signal.SIG_IGN)
+        for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def _end_workers(workers: set[BaseProcess]) -> None:
+    """Have *workers* exit along with the harnesses they run, and wait for it.
+
+    Each is told until it does: a process that was forked but does not run its
+    own program yet still has the signal handlers of this one, and drops the
+    signal.
+    """
+    for worker in workers:
+        end_worker(worker)
+    for worker in workers:
+        worker.join(timeout=0.5)
+        while worker.is_alive():
+            end_worker(worker)
+            worker.join(timeout=0.5)
+
+
+def _run_in_pool(
+    run: _RunContext,
+    plan: PoolPlan,
+    on_attempt_start: Callable[[Task, int], None],
+    shared: dict,
+    mcp_staging: dict[tuple, dict],
+) -> Iterator[AttemptOutcome]:
+    not_ours = set(mp.active_children())
+    pending: dict[Future[AttemptOutcome], tuple[Task, int]] = {}
     with ProcessPoolExecutor(
         max_workers=plan.n_parallel,
-        mp_context=ctx,
-        initializer=_init_worker,
-        initargs=(worker_shared, mcp_staging),
+        mp_context=mp.get_context("spawn"),
+        initializer=_start_worker,
+        initargs=(run, shared, mcp_staging),
     ) as pool:
-        for batch in batches:
-            if not batch:
-                continue
-            futures: dict[Future[AttemptOutcome], tuple[Task, int]] = {}
-            for task, attempt_n in batch:
-                _announce(task, attempt_n)
-                started = _utc_now_iso()
-                fut = pool.submit(
-                    _worker_entry,
-                    task,
-                    attempt_n,
-                    cfg,
-                    provider_name,
-                    model,
-                    paths,
-                    started,
-                    run_tmp_root,
-                    skills_to_exclude,
-                )
-                futures[fut] = (task, attempt_n)
-            for fut in as_completed(futures):
-                task, attempt_n = futures[fut]
-                try:
-                    outcome = fut.result()
-                except AgentExamError:
-                    # Deliberate framework signals — a bad config or an
-                    # exhausted rate limit applies to the whole run, so let
-                    # them abort it.
-                    raise
-                except Exception as exc:
-                    print(
-                        f"attempt error {task.suite}::{task.name} "
-                        f"attempt-{attempt_n}: {exc!r}",
-                        file=sys.stderr,
-                    )
-                    outcome = AttemptOutcome(
-                        suite=task.suite,
-                        task_name=task.name,
-                        attempt_n=attempt_n,
-                        attempt_cwd=paths.attempt_cwd(task.suite, task.name, attempt_n),
-                        run_result=None,
-                        error_verdict="error",
-                    )
-                yield outcome
+        try:
+            for batch in plan.batches():
+                for task, attempt_n in batch:
+                    on_attempt_start(task, attempt_n)
+                    future = pool.submit(_worker_entry, task, attempt_n)
+                    pending[future] = task, attempt_n
+                for future in as_completed(list(pending)):
+                    task, attempt_n = pending.pop(future)
+                    yield _outcome_of(future.result, task, attempt_n, run.paths)
+        except BaseException as exc:
+            # Cancelling alone would let every worker finish the attempt it is
+            # at, and start those already handed to it.
+            with _signals_ignored():
+                _end_workers(set(mp.active_children()) - not_ours)
+                pool.shutdown(cancel_futures=True)
+            if isinstance(exc, (RunError, BrokenProcessPool)):
+                yield from _finished(pending, run.paths)
+            if isinstance(exc, BrokenProcessPool):
+                raise RunError(
+                    "a worker process died, e.g. for lack of memory, "
+                    "and the attempts in progress with it"
+                ) from exc
+            raise
+
+
+def _finished(
+    pending: dict[Future[AttemptOutcome], tuple[Task, int]], paths: RunPaths
+) -> Iterator[AttemptOutcome]:
+    """The outcomes among *pending*, of a pool that has shut down."""
+    for future, (task, attempt_n) in pending.items():
+        if future.cancelled():
+            continue
+        with contextlib.suppress(RunError, BrokenProcessPool):
+            yield _outcome_of(future.result, task, attempt_n, paths)

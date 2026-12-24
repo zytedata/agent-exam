@@ -297,6 +297,25 @@ def test_wildcard_run_skips_every_tagged_task(tmp_path, monkeypatch):
     assert _tasks_ran(run_dir) == ["cheap::quick"]
 
 
+def test_wildcard_run_skips_a_tagged_suite_even_if_it_is_the_only_one(tmp_path):
+    root = _project(
+        tmp_path,
+        config="tags: {expensive: {exclude_by_default: true}}\n",
+        suites={
+            "pricey": {
+                "suite.yml": "tags: [expensive]\n",
+                "tasks": {"slow": _TASK_YAML},
+            }
+        },
+    )
+    with pytest.raises(UsageError, match=r"every task in \* is excluded by tag"):
+        _run(root, specs=[("*", None)], without_skill=False)
+
+    # Naming the task asks for it, in whatever suite.
+    _run(root, specs=[("*", "slow")], without_skill=False)
+    assert _tasks_ran(_last_run_json(root)[1]) == ["pricey::slow"]
+
+
 def test_naming_the_tagged_suite_runs_it(tmp_path, monkeypatch):
     root = _tagged_project(tmp_path)
     monkeypatch.chdir(root)

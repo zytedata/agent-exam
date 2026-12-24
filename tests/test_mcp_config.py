@@ -21,8 +21,14 @@ import pytest
 
 from agent_exam.config import McpHttpServer, McpStdioServer, load_config
 from agent_exam.errors import UsageError
-from agent_exam.mcp import preflight, resolve_servers, token_lifetimes
-from agent_exam.oauth import login
+from agent_exam.mcp import (
+    held_tokens,
+    preflight,
+    renew_tokens,
+    resolve_servers,
+    token_lifetimes,
+)
+from agent_exam.oauth import login, refresh_login
 from agent_exam.providers import get_provider
 from agent_exam.tasks import load_task
 from agent_exam.validation import validate_suite
@@ -220,6 +226,30 @@ def test_preflight_does_not_treat_project_root_as_a_missing_variable(tmp_path):
     results = preflight(cfg, get_provider("claude_code"))
 
     assert [r.status for r in results] == ["OK"]
+
+
+def test_preflight_looks_for_the_command_a_reference_stands_for(tmp_path, monkeypatch):
+    config = """\
+default_harness: dummy
+mcp_servers:
+  own: {command: "${PROJECT_ROOT}/server"}
+  gone: {command: "${PROJECT_ROOT}/no-such-server"}
+  unset: {command: "${NO_SUCH_VARIABLE}/server"}
+"""
+    monkeypatch.delenv("NO_SUCH_VARIABLE", raising=False)
+    root = _project(tmp_path, config)
+    server = root / "server"
+    server.write_text("#!/bin/sh\n")
+    server.chmod(0o755)
+
+    results = preflight(load_config(root), get_provider("claude_code"))
+
+    fails = {r.name: r.hint for r in results if r.status == "FAIL"}
+    assert len(fails) == 2
+    assert "gone" in fails["mcp server commands"]
+    assert "own" not in fails["mcp server commands"]
+    assert "unset" not in fails["mcp server commands"]
+    assert any("NO_SUCH_VARIABLE" in hint for hint in fails.values())
 
 
 def test_preflight_reports_a_missing_variable_in_stdio_args(tmp_path):
@@ -489,6 +519,26 @@ def _counting_urlopen(payload: dict, calls: list):
     return urlopen
 
 
+def test_a_token_is_asked_for_with_the_configured_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPORTS_CLIENT_ID", "id")
+    monkeypatch.setenv("REPORTS_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("REPORTS_SCOPE", "reports:read")
+    sent = {}
+
+    def urlopen(request, timeout=None):
+        sent.update(urllib.parse.parse_qsl(request.data.decode()))
+        return _FakeTokenResponse({"access_token": "tok"})
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    config = _OAUTH_CONFIG.replace(
+        "      env_var:", '      scope: "${REPORTS_SCOPE}"\n      env_var:'
+    )
+
+    resolve_servers(load_config(_project(tmp_path, config)))
+
+    assert sent["scope"] == "reports:read"
+
+
 def test_resolve_records_how_long_the_oauth_token_lives(tmp_path, monkeypatch):
     monkeypatch.setenv("REPORTS_CLIENT_ID", "id")
     monkeypatch.setenv("REPORTS_CLIENT_SECRET", "secret")
@@ -531,13 +581,58 @@ def test_a_spent_token_is_minted_again(tmp_path, monkeypatch):
     cfg = load_config(_project(tmp_path, _OAUTH_CONFIG))
 
     resolve_servers(cfg)
-    # Past the point the run renews at, short of the token's own expiry.
-    later = time.time() + 150
+    later = time.time() + 200
     monkeypatch.setattr("agent_exam.mcp.time.time", lambda: later)
     resolved = resolve_servers(cfg)
 
     assert resolved["reports"]["headers"] == {"Authorization": "Bearer tok2"}
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "budget", "minted"),
+    [
+        (150, 20, 1),  # 30s left
+        (150, 60, 2),
+        # Longer than any token lives, so a fresh one has to do.
+        (10, 900, 1),
+        (60, 900, 2),
+    ],
+)
+def test_a_token_is_renewed_for_the_time_it_is_needed(
+    tmp_path, monkeypatch, elapsed, budget, minted
+):
+    monkeypatch.setenv("REPORTS_CLIENT_ID", "id")
+    monkeypatch.setenv("REPORTS_CLIENT_SECRET", "secret")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "urllib.request.urlopen", _counting_urlopen({"expires_in": 180}, calls)
+    )
+    now = 1000.0
+    monkeypatch.setattr("agent_exam.mcp.time.time", lambda: now)
+    cfg = load_config(_project(tmp_path, _OAUTH_CONFIG))
+
+    renew_tokens(cfg, ["reports"], budget)
+    now += elapsed
+    renew_tokens(cfg, None, budget)
+    resolved = resolve_servers(cfg)
+
+    assert resolved["reports"]["headers"] == {"Authorization": f"Bearer tok{minted}"}
+    assert len(calls) == minted
+    assert held_tokens()["reports"]["token"] == f"tok{minted}"
+
+
+def test_a_token_that_declares_no_lifetime_is_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPORTS_CLIENT_ID", "id")
+    monkeypatch.setenv("REPORTS_CLIENT_SECRET", "secret")
+    calls: list[str] = []
+    monkeypatch.setattr("urllib.request.urlopen", _counting_urlopen({}, calls))
+    cfg = load_config(_project(tmp_path, _OAUTH_CONFIG))
+
+    renew_tokens(cfg, None, 300)
+    renew_tokens(cfg, None, 300)
+
+    assert len(calls) == 1
 
 
 def test_resolve_reports_a_missing_oauth_variable(tmp_path, monkeypatch):
@@ -723,6 +818,112 @@ def test_resolve_refreshes_a_stored_login(tmp_path, monkeypatch):
     assert stored["refresh_token"] == "ref2"
 
 
+_REPORTS_URL = "https://reports.example.test/mcp"
+_LOGIN = {
+    "token_endpoint": "https://auth.example.test/token",
+    "client_id": "dyn",
+    "refresh_token": "ref1",
+}
+
+
+def test_concurrent_refreshes_use_a_rotated_token_once(tmp_path, monkeypatch):
+    """A server that sees one again revokes the login."""
+    path = _store_login(monkeypatch, tmp_path, _LOGIN)
+    sent = []
+    other = threading.Thread(target=refresh_login, args=(_REPORTS_URL, "reports", "x"))
+
+    def urlopen(request, timeout=None):
+        body = dict(urllib.parse.parse_qsl(request.data.decode()))
+        sent.append(body["refresh_token"])
+        if len(sent) == 1:
+            other.start()
+            other.join(timeout=0.2)
+        return _FakeTokenResponse(
+            {"access_token": "tok", "refresh_token": f"ref{len(sent) + 1}"}
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    refresh_login(_REPORTS_URL, "reports", "x")
+    other.join(timeout=10)
+
+    assert sent == ["ref1", "ref2"]
+    assert json.loads(path.read_text())[_REPORTS_URL]["refresh_token"] == "ref3"
+
+
+def test_a_login_can_be_used_where_the_store_is_read_only(tmp_path, monkeypatch):
+    path = _store_login(monkeypatch, tmp_path, _LOGIN)
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen({"access_token": "a"}))
+    path.parent.chmod(0o500)
+    try:
+        assert refresh_login(_REPORTS_URL, "reports", "x") == ("a", None)
+    finally:
+        path.parent.chmod(0o700)
+
+
+def test_a_login_can_be_used_without_file_locks(tmp_path, monkeypatch):
+    """As on Windows."""
+    _store_login(monkeypatch, tmp_path, _LOGIN)
+    monkeypatch.setattr("agent_exam.oauth.fcntl", None)
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen({"access_token": "a"}))
+    assert refresh_login(_REPORTS_URL, "reports", "x") == ("a", None)
+
+
+_ROTATED = {"access_token": "tok", "refresh_token": "ref2"}
+
+
+def test_the_login_store_is_private_and_keeps_the_other_logins(tmp_path, monkeypatch):
+    path = _store_login(monkeypatch, tmp_path, _LOGIN)
+    path.write_text(json.dumps({_REPORTS_URL: _LOGIN, "https://other.test": _LOGIN}))
+    path.chmod(0o644)
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen(_ROTATED))
+
+    refresh_login(_REPORTS_URL, "reports", "x")
+
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(path.read_text()) == {
+        _REPORTS_URL: {**_LOGIN, "refresh_token": "ref2"},
+        "https://other.test": _LOGIN,
+    }
+
+
+def test_a_failure_to_store_a_login_leaves_the_store_as_it_was(tmp_path, monkeypatch):
+    path = _store_login(monkeypatch, tmp_path, _LOGIN)
+    before = path.read_text()
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen(_ROTATED))
+
+    def dump(obj, fh, **kwargs):
+        fh.write("{")
+        raise OSError("disk full")
+
+    monkeypatch.setattr("agent_exam.oauth.json.dump", dump)
+    with pytest.raises(OSError, match="disk full"):
+        refresh_login(_REPORTS_URL, "reports", "x")
+
+    assert path.read_text() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "mcp-oauth.json",
+        "mcp-oauth.lock",
+    ]
+
+
+@pytest.mark.parametrize("content", ['{"https://other.test": {', "[]"])
+def test_an_unreadable_login_store_is_reported_and_kept(tmp_path, monkeypatch, content):
+    """Going on as if it was empty would drop every login in it."""
+    path = _store_login(monkeypatch, tmp_path, _LOGIN)
+    path.write_text(content)
+    cfg = load_config(_project(tmp_path, _LOGIN_CONFIG))
+
+    with pytest.raises(UsageError, match="cannot read the MCP logins"):
+        resolve_servers(cfg)
+    by_name = {r.name: r for r in preflight(cfg, get_provider("claude_code"))}
+    assert by_name["mcp server logins"].status == "FAIL"
+    assert "cannot read the MCP logins" in by_name["mcp server logins"].hint
+    with pytest.raises(UsageError, match="cannot read the MCP logins"):
+        _log_in(cfg, monkeypatch)
+    assert path.read_text() == content
+
+
 def test_resolve_reports_a_missing_login(tmp_path, monkeypatch):
     _store_login(monkeypatch, tmp_path, None)
     cfg = load_config(_project(tmp_path, _LOGIN_CONFIG))
@@ -754,41 +955,34 @@ def test_preflight_passes_with_a_stored_login(tmp_path, monkeypatch):
     assert by_name["mcp servers"].status == "OK"
 
 
-def test_login_registers_a_client_and_stores_the_refresh_token(tmp_path, monkeypatch):
-    path = _store_login(monkeypatch, tmp_path, None)
-    cfg = load_config(_project(tmp_path, _LOGIN_CONFIG))
-    seen = {}
+def _log_in(cfg, monkeypatch) -> dict:
+    """Log in to the `reports` server of *cfg* with a fake browser and a fake
+    authorization server, returning what those were sent."""
+    seen: dict = {}
+    responses = {
+        "https://reports.example.test/.well-known/oauth-protected-resource/mcp": {
+            "authorization_servers": ["https://auth.example.test/tenant"],
+            "scopes_supported": ["reports:read"],
+        },
+        "https://auth.example.test/.well-known/oauth-authorization-server/tenant": {
+            "authorization_endpoint": "https://auth.example.test/authorize",
+            "token_endpoint": "https://auth.example.test/token",
+            "registration_endpoint": "https://auth.example.test/register",
+        },
+        "https://auth.example.test/register": {"client_id": "dyn"},
+        "https://auth.example.test/token": {
+            "access_token": "acc",
+            "refresh_token": "ref",
+        },
+    }
 
     def urlopen(request, timeout=None):
         url = request if isinstance(request, str) else request.full_url
-        if (
-            url
-            == "https://reports.example.test/.well-known/oauth-protected-resource/mcp"
-        ):
-            return _FakeTokenResponse(
-                {
-                    "authorization_servers": ["https://auth.example.test/tenant"],
-                    "scopes_supported": ["reports:read"],
-                }
-            )
-        if (
-            url
-            == "https://auth.example.test/.well-known/oauth-authorization-server/tenant"
-        ):
-            return _FakeTokenResponse(
-                {
-                    "authorization_endpoint": "https://auth.example.test/authorize",
-                    "token_endpoint": "https://auth.example.test/token",
-                    "registration_endpoint": "https://auth.example.test/register",
-                }
-            )
-        if url == "https://auth.example.test/register":
+        if url.endswith("/register"):
             seen["registration"] = json.loads(request.data)
-            return _FakeTokenResponse({"client_id": "dyn"})
-        if url == "https://auth.example.test/token":
+        if url.endswith("/token"):
             seen["token"] = dict(urllib.parse.parse_qsl(request.data.decode()))
-            return _FakeTokenResponse({"access_token": "acc", "refresh_token": "ref"})
-        raise urllib.error.URLError(f"unexpected {url}")
+        return _FakeTokenResponse(responses[url])
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
 
@@ -808,6 +1002,14 @@ def test_login_registers_a_client_and_stores_the_refresh_token(tmp_path, monkeyp
         threading.Thread(target=visit).start()
 
     login(cfg, "reports", open_url=open_url, timeout=10)
+    return seen
+
+
+def test_login_registers_a_client_and_stores_the_refresh_token(tmp_path, monkeypatch):
+    path = _store_login(monkeypatch, tmp_path, None)
+    cfg = load_config(_project(tmp_path, _LOGIN_CONFIG))
+
+    seen = _log_in(cfg, monkeypatch)
 
     assert seen["authorize_endpoint"] == "https://auth.example.test/authorize"
     assert seen["registration"]["redirect_uris"] == [seen["authorize"]["redirect_uri"]]
@@ -826,3 +1028,22 @@ def test_login_registers_a_client_and_stores_the_refresh_token(tmp_path, monkeyp
         "client_id": "dyn",
         "refresh_token": "ref",
     }
+
+
+def test_login_expands_the_references_to_a_client_of_your_own(tmp_path, monkeypatch):
+    path = _store_login(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("REPORTS_CLIENT_ID", "own-client")
+    monkeypatch.setenv("REPORTS_SCOPE", "reports:write")
+    config = _LOGIN_CONFIG.replace(
+        "    oauth:\n",
+        '    oauth:\n      client_id: "${REPORTS_CLIENT_ID}"\n'
+        '      scope: "${REPORTS_SCOPE}"\n',
+    )
+
+    seen = _log_in(load_config(_project(tmp_path, config)), monkeypatch)
+
+    assert "registration" not in seen
+    assert seen["authorize"]["client_id"] == "own-client"
+    assert seen["authorize"]["scope"] == "reports:write"
+    assert seen["token"]["client_id"] == "own-client"
+    assert json.loads(path.read_text())[_REPORTS_URL]["client_id"] == "own-client"

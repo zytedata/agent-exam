@@ -1,25 +1,22 @@
-"""End-to-end test for `agent-exam rescore`.
+"""End-to-end tests for `agent-exam rescore`.
 
-Builds a minimal project root (pyproject.toml + evals/ tree + one run dir
+Each builds a minimal project root (pyproject.toml + evals/ tree + one run dir
 with frozen attempt artifacts) inside tmp_path, swaps in a stub provider
 so no real LLM calls happen, then drives `commands.rescore.run()`
 directly and inspects the new report file.
-
-Exercises the bug that originally slipped through at step 8:
-`load_task` returns `list[Task]` (for trigger expansion), not a single
-Task — rescore has to match the archived attempt by name.
 """
 
 from __future__ import annotations
 
 import json
-from textwrap import dedent
 from typing import TYPE_CHECKING
 
 import pytest
+from fixtures.run_dirs import entry, write_attempt, write_report, write_run
 
 from agent_exam.commands import rescore
-from agent_exam.errors import UsageError
+from agent_exam.commands._loader import load_run
+from agent_exam.errors import RateLimitExhausted, UsageError
 from agent_exam.providers.base import Provider
 from agent_exam.schemas import Metrics, RunResult, TextBlock, Tokens, Turn
 
@@ -37,7 +34,11 @@ class _StubJudgeProvider(Provider):
 
     name = "claude_code"
 
-    def __init__(self, verdict_map: dict[str, str], calls: list[tuple[str, str]]):
+    def __init__(
+        self,
+        verdict_map: dict[str, str | Exception],
+        calls: list[tuple[str, str]],
+    ):
         self.verdict_map = verdict_map
         self.calls = calls
 
@@ -76,6 +77,8 @@ class _StubJudgeProvider(Provider):
         for key, response in self.verdict_map.items():
             if key in prompt:
                 self.calls.append((key, prompt))
+                if isinstance(response, Exception):
+                    raise response
                 if response in ("YES", "NO", "UNCLEAR"):
                     return f"reasoning cites {key}\nVERDICT: {response}"
                 return response
@@ -98,105 +101,41 @@ judge:
 """
 
 
-def _write_project(tmp_path: Path) -> Path:
+RUN = "run-2026-04-23-1500"
+
+
+@pytest.fixture
+def evals(tmp_path, monkeypatch) -> Path:
+    """The evals dir of an empty project, which is the current directory."""
     root = tmp_path / "project"
-    (root / "evals" / "suites" / "my-skill" / "tasks").mkdir(parents=True)
-    (root / "evals" / "fixtures").mkdir(parents=True)
-    (root / "evals" / "runs").mkdir(parents=True)
+    (root / "evals" / "suites" / "s" / "tasks").mkdir(parents=True)
     (root / "pyproject.toml").write_text(_PYPROJECT)
     (root / "evals" / "config.yaml").write_text(_CONFIG)
-    return root
+    monkeypatch.chdir(root)
+    return root / "evals"
 
 
-def _write_run(
-    root: Path,
-    run_id: str,
-    suite: str,
-    task: str,
-    attempt: int,
-    *,
-    final_output: str,
-    initial_report_ts: str,
-    initial_attempts: list[dict],
-) -> Path:
-    run_dir = root / "evals" / "runs" / run_id
-    (run_dir / "reports").mkdir(parents=True)
-    attempt_dir = run_dir / "artifacts" / suite / task / f"attempt-{attempt}"
-    (attempt_dir / "cwd").mkdir(parents=True)
-
-    (run_dir / "run.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "run_id": run_id,
-                "run_mode": "run",
-                "started_at": "2026-04-23T14:00:00Z",
-                "finished_at": "2026-04-23T14:00:30Z",
-                "config": {
-                    "k": 1,
-                    "models": ["claude-sonnet-4-6"],
-                    "provider": "claude_code",
-                },
-            }
-        )
-    )
-    (attempt_dir / "attempt.json").write_text(
-        json.dumps(
-            {
-                "provider": "claude_code",
-                "model": "claude-sonnet-4-6",
-                "started_at": "2026-04-23T14:00:01Z",
-                "finished_at": "2026-04-23T14:00:25Z",
-                "raw_transcript_path": None,
-                "metrics": {
-                    "wall_time_seconds": 24.0,
-                    "tokens": {"input": 1000, "output": 100, "cache_read": 0},
-                    "cost_usd": 0.01,
-                    "peak_context": 1100,
-                    "turn_count": 2,
-                    "raw": {},
-                },
-            }
-        )
-    )
-    (attempt_dir / "trajectory.json").write_text(
-        json.dumps(
-            {
-                "turns": [
-                    {
-                        "role": "user",
-                        "content": [{"type": "text", "text": "do the thing"}],
-                    },
-                    {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": final_output}],
-                        "model": "claude-sonnet-4-6",
-                        "tokens": {"input": 1000, "output": 100, "cache_read": 0},
-                        "context": 1100,
-                    },
-                ]
-            }
-        )
-    )
-    (run_dir / "reports" / f"{initial_report_ts}.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "started_at": "2026-04-23T14:00:25Z",
-                "finished_at": "2026-04-23T14:00:30Z",
-                "scope": None,
-                "attempts": initial_attempts,
-            }
-        )
-    )
-    return run_dir
+def _write_task(evals: Path, *assertions: str, task: str = "t", **fields: str) -> None:
+    lines = ["kind: execute", "prompt: do the thing"]
+    lines += [f"{name}: {value}" for name, value in fields.items()]
+    lines += ["assertions:", *(f"  - {a}" for a in assertions)]
+    (evals / "suites" / "s" / "tasks" / f"{task}.yaml").write_text("\n".join(lines))
 
 
-def _stub_judge(monkeypatch, verdict_map: dict[str, str]):
+def _write_trigger(evals: Path, positive: list[str], negative: list[str]) -> None:
+    lines = ["kind: trigger", "skill: my-skill"]
+    lines += ["positive:", *(f"  - {prompt}" for prompt in positive)]
+    lines += ["negative:", *(f"  - {prompt}" for prompt in negative)]
+    (evals / "suites" / "s" / "tasks" / "trigger.yaml").write_text("\n".join(lines))
+
+
+def _stub_judge(
+    monkeypatch, verdict_map: dict[str, str | Exception]
+) -> list[tuple[str, str]]:
     r"""Replace `commands.rescore.get_provider` with one that hands back
     a stub provider — every judge LLM call routes through it.
 
-    `verdict_map` is `{criterion_substring_match: "YES"|"NO"|raw_response}`.
+    `verdict_map` is `{prompt_substring_match: "YES"|"NO"|raw_response|exception}`.
     Default when no key matches: "reasoning\\nVERDICT: YES".
     """
     calls: list[tuple[str, str]] = []  # (criterion_key, prompt)
@@ -207,225 +146,287 @@ def _stub_judge(monkeypatch, verdict_map: dict[str, str]):
     return calls
 
 
-def test_rescore_unchanged_yaml_hits_cache(tmp_path, monkeypatch):
-    """First run populates cache; rescore with same YAML hits cache and skips LLM calls."""
-    root = _write_project(tmp_path)
-    (root / "evals" / "suites" / "my-skill" / "tasks" / "basic.yaml").write_text(
-        dedent(
-            """\
-            kind: execute
-            prompt: do the thing
-            assertions:
-              - judge: The response reports success.
-            """
-        )
-    )
-    run_dir = _write_run(
-        root,
-        "run-2026-04-23-1500",
-        "my-skill",
-        "basic",
-        1,
-        final_output="I did the thing successfully.",
-        initial_report_ts="2026-04-23-150000",
-        initial_attempts=[
-            {
-                "suite": "my-skill",
-                "task": "basic",
-                "attempt": 1,
-                "verdict": "pass",
-                "assertions": [],
-            }
-        ],
-    )
-    from agent_exam.judge.cache import JudgeCache, agent_output_hash, key_for
-    from agent_exam.serde import trajectory_from_dict
+def _rescored(evals: Path) -> dict[tuple[str, int], dict]:
+    """The attempts in the newest report, by task and number."""
+    return {
+        (a["task"], a["attempt"]): a for a in load_run(evals, RUN).reports[-1].attempts
+    }
 
-    traj = trajectory_from_dict(
-        json.loads(
-            (run_dir / "artifacts/my-skill/basic/attempt-1/trajectory.json").read_text()
-        )
-    )
-    oh = agent_output_hash(traj)
-    criterion = "The response reports success."
-    k = key_for(criterion, oh, "haiku-test")
-    cache = JudgeCache(run_dir / "judge-cache.json")
-    cache.put(k, criterion, "YES", "cached reasoning")
 
+def _verdicts(evals: Path) -> dict[tuple[str, int], str]:
+    return {key: a["verdict"] for key, a in _rescored(evals).items()}
+
+
+def test_rescore_unchanged_yaml_hits_cache(evals, monkeypatch):
+    """A second rescore with the same YAML hits the cache and skips LLM calls."""
+    _write_task(evals, "judge: The response reports success.")
+    write_run(evals, RUN, entry())
     calls = _stub_judge(monkeypatch, {})
 
-    monkeypatch.chdir(root)
-    exit_code = rescore.run(root / "evals", "run-2026-04-23-1500")
-    assert exit_code == 0
+    assert rescore.run(evals, RUN) == 0
+    assert _rescored(evals)["t", 1]["assertions"][0]["details"]["cache"] == "miss"
+    assert len(calls) == 1
 
+    assert rescore.run(evals, RUN) == 0
+    [graded] = _rescored(evals)["t", 1]["assertions"]
+    assert graded["details"]["cache"] == "hit"
+    assert graded["details"]["verdict"] == "YES"
+    assert len(calls) == 1
+
+
+def test_rescore_changed_criterion_is_cache_miss(evals, monkeypatch):
+    """Tightening the criterion between two gradings forces a fresh judge call."""
+    _write_task(evals, "judge: The response reports success.")
+    write_run(evals, RUN, entry())
+    calls = _stub_judge(monkeypatch, {"NEW CRITERION": "NO"})
+    assert rescore.run(evals, RUN) == 0
+
+    _write_task(evals, "judge: NEW CRITERION that was never cached.")
+    assert rescore.run(evals, RUN) == 1
+    [graded] = _rescored(evals)["t", 1]["assertions"]
+    assert graded["details"]["verdict"] == "NO"
+    assert graded["details"]["cache"] == "miss"
+    assert len(calls) == 2
+
+
+def test_a_trigger_case_is_found_by_its_prompt(evals, monkeypatch, capsys):
+    """Its index in the archive is from the lists as they were at the time."""
+    _write_trigger(evals, ["Fire."], ["Do not fire.", "Nor here."])
+    run = write_run(evals, RUN)
+    write_attempt(evals, RUN, "trigger-0", prompt="Dropped since.")
+    write_attempt(evals, RUN, "trigger-1", prompt="Fire.\n")
+    write_attempt(evals, RUN, "trigger-2", prompt="Do not fire.")
+    write_report(evals, RUN, "2026-04-23-150000", entry("trigger-0"))
+    _stub_judge(monkeypatch, {})
+
+    assert rescore.run(evals, RUN) == 1
+    graded = _rescored(evals)
+    assert {
+        task: (a["verdict"], [x["type"] for x in a["assertions"]])
+        for (task, _), a in graded.items()
+    } == {
+        "trigger-1": ("fail", ["first_skill"]),
+        "trigger-2": ("pass", ["skill_not_invoked"]),
+    }
+    err = capsys.readouterr().err
+    assert "skipped s::trigger-0 attempt-1" in err
+    assert "prompt is no longer in the task file" in err
+
+    reports = len(list(run.reports_dir.iterdir()))
+    with pytest.raises(UsageError, match="can be graded with the task files"):
+        rescore.run(evals, f"{RUN}::s::trigger-0")
+    assert len(list(run.reports_dir.iterdir())) == reports
+
+
+def test_a_trigger_case_is_found_though_the_harness_expanded_its_prompt(
+    evals, monkeypatch
+):
+    _write_trigger(evals, ["/skill:demo now"], ["Do not fire."])
+    write_run(evals, RUN)
+    write_attempt(
+        evals,
+        RUN,
+        "trigger-0",
+        prompt='<skill name="demo">...</skill> now',
+        sent_prompt="/skill:demo now",
+    )
+    _stub_judge(monkeypatch, {})
+
+    rescore.run(evals, RUN)
+    assert list(_rescored(evals)) == [("trigger-0", 1)]
+
+
+# The last one has a file of that name, but one with the cases `trigger-<index>`.
+@pytest.mark.parametrize("task", ["ghost", "ghost-1", "trigger"])
+def test_rescore_errors_cleanly_when_yaml_missing(evals, monkeypatch, task):
+    _write_trigger(evals, ["Fire."], ["Do not fire."])
+    write_run(evals, RUN, entry(task))
+    _stub_judge(monkeypatch, {})
+    with pytest.raises(UsageError, match="task YAML not found"):
+        rescore.run(evals, RUN)
+
+
+@pytest.mark.parametrize(
+    ("scope", "recorded"),
+    [
+        ("", None),
+        ("::s", {"suite": "s"}),
+        ("::s::t", {"suite": "s", "task": "t"}),
+    ],
+)
+def test_rescore_scope_dict_written(evals, monkeypatch, scope, recorded):
+    _write_task(evals, "judge: x.")
+    write_run(evals, RUN, entry())
+    _stub_judge(monkeypatch, {})
+
+    rescore.run(evals, f"{RUN}{scope}")
+    report = load_run(evals, RUN).reports[-1]
+    assert json.loads(report.path.read_text())["scope"] == recorded
+
+
+@pytest.mark.parametrize(
+    ("scope", "message"),
+    [
+        ("", "no archived attempts in"),
+        ("::nope", "no archived attempts for suite 'nope'"),
+        ("::s::nope", "no archived attempts for s::nope"),
+        ("::s::t::attempt-1", "does not accept ::attempt-N"),
+    ],
+)
+def test_nothing_to_rescore(evals, scope, message):
+    write_run(evals, RUN, *([entry()] if scope else []))
+    with pytest.raises(UsageError, match=message):
+        rescore.run(evals, f"{RUN}{scope}")
+
+
+@pytest.mark.parametrize("verdict", ["timeout", "error"])
+def test_an_attempt_that_did_not_finish_keeps_its_verdict(evals, monkeypatch, verdict):
+    """However well what it left behind would grade."""
+    _write_task(evals, "judge: x.")
+    write_run(evals, RUN, entry(verdict=verdict), error_verdict=verdict)
+    calls = _stub_judge(monkeypatch, {})
+
+    assert rescore.run(evals, RUN) == 1
+    assert _verdicts(evals) == {("t", 1): verdict}
     assert calls == []
 
-    reports = sorted((run_dir / "reports").glob("*.json"))
-    assert len(reports) == 2
-    new = json.loads(reports[-1].read_text())
-    assert new["scope"] is None
-    assert new["attempts"][0]["verdict"] == "pass"
-    assert new["attempts"][0]["assertions"][0]["details"]["cache"] == "hit"
-    assert new["attempts"][0]["assertions"][0]["details"]["verdict"] == "YES"
 
-
-def test_rescore_changed_criterion_is_cache_miss(tmp_path, monkeypatch):
-    """Tightening the criterion between run and rescore forces a fresh judge call."""
-    root = _write_project(tmp_path)
-    (root / "evals" / "suites" / "my-skill" / "tasks" / "basic.yaml").write_text(
-        dedent(
-            """\
-            kind: execute
-            prompt: do the thing
-            assertions:
-              - judge: NEW CRITERION that was never cached.
-            """
-        )
-    )
-    run_dir = _write_run(
-        root,
-        "run-2026-04-23-1500",
-        "my-skill",
-        "basic",
-        1,
-        final_output="I did the thing successfully.",
-        initial_report_ts="2026-04-23-150000",
-        initial_attempts=[
-            {
-                "suite": "my-skill",
-                "task": "basic",
-                "attempt": 1,
-                "verdict": "pass",
-                "assertions": [],
-            }
-        ],
-    )
-    from agent_exam.judge.cache import JudgeCache, agent_output_hash, key_for
-    from agent_exam.serde import trajectory_from_dict
-
-    traj = trajectory_from_dict(
-        json.loads(
-            (run_dir / "artifacts/my-skill/basic/attempt-1/trajectory.json").read_text()
-        )
-    )
-    oh = agent_output_hash(traj)
-    cache = JudgeCache(run_dir / "judge-cache.json")
-    cache.put(
-        key_for("The response reports success.", oh, "haiku-test"),
-        "The response reports success.",
-        "YES",
-        "stale reasoning",
-    )
-
-    calls = _stub_judge(monkeypatch, {"NEW CRITERION": "NO"})
-
-    monkeypatch.chdir(root)
-    exit_code = rescore.run(root / "evals", "run-2026-04-23-1500")
-
-    assert len(calls) == 1
-    assert exit_code == 1
-
-    reports = sorted((run_dir / "reports").glob("*.json"))
-    new = json.loads(reports[-1].read_text())
-    assertion = new["attempts"][0]["assertions"][0]
-    assert assertion["details"]["verdict"] == "NO"
-    assert assertion["details"]["cache"] == "miss"
-
-
-def test_rescore_matches_trigger_case_by_name(tmp_path, monkeypatch):
-    """Trigger YAMLs expand into N Tasks. Rescore must pick the one whose
-    `name` matches the archived attempt (regression test for the list/Task bug).
-    """
-    root = _write_project(tmp_path)
-    (root / "evals" / "suites" / "my-skill" / "tasks" / "trigger.yaml").write_text(
-        dedent(
-            """\
-            kind: trigger
-            skill: my-skill
-            positive:
-              - Should fire the skill.
-            negative:
-              - Should not fire the skill.
-            """
-        )
-    )
-    run_dir = _write_run(
-        root,
-        "run-2026-04-23-1600",
-        "my-skill",
-        "trigger-1",
-        1,
-        final_output="(skill wasn't supposed to fire — agent said nothing)",
-        initial_report_ts="2026-04-23-160000",
-        initial_attempts=[
-            {
-                "suite": "my-skill",
-                "task": "trigger-1",
-                "attempt": 1,
-                "verdict": "pass",
-                "assertions": [],
-            }
-        ],
-    )
-
+@pytest.mark.parametrize(
+    ("initial", "attempt", "expected"),
+    [
+        ("timeout", {}, "timeout"),
+        ("error", {"mcp_server_status": {"files": "failed"}}, "error"),
+        (
+            "error",
+            {"mcp_server_status": {}, "mcp_servers_attached": ["files"]},
+            "error",
+        ),
+        # All was well until the scoring, which is being done over.
+        ("error", {}, "pass"),
+        ("error", {"mcp_server_status": {"files": "connected"}}, "pass"),
+        ("fail", {}, "pass"),
+        # An attempt.json with the field is the better source.
+        ("error", {"error_verdict": None}, "pass"),
+    ],
+)
+def test_without_an_error_verdict_the_runs_own_report_tells(
+    evals, monkeypatch, initial, attempt, expected
+):
+    _write_task(evals, "judge: x.")
+    write_run(evals, RUN, entry(verdict=initial), **attempt)
     _stub_judge(monkeypatch, {})
 
-    monkeypatch.chdir(root)
-    exit_code = rescore.run(root / "evals", "run-2026-04-23-1600::my-skill::trigger-1")
-    assert exit_code == 0
-
-    reports = sorted((run_dir / "reports").glob("*.json"))
-    new = json.loads(reports[-1].read_text())
-    assert new["scope"] == {"suite": "my-skill", "task": "trigger-1"}
-    assert new["attempts"][0]["assertions"][0]["type"] == "skill_not_invoked"
+    for _ in range(2):  # the second time there is a newer report
+        rescore.run(evals, RUN)
+        assert _verdicts(evals) == {("t", 1): expected}
 
 
-def test_rescore_errors_cleanly_when_yaml_missing(tmp_path, monkeypatch):
-    root = _write_project(tmp_path)
-    _write_run(
-        root,
-        "run-2026-04-23-1700",
-        "my-skill",
-        "ghost",
-        1,
-        final_output="x",
-        initial_report_ts="2026-04-23-170000",
-        initial_attempts=[],
-    )
-    monkeypatch.chdir(root)
-    with pytest.raises(UsageError, match="task YAML not found"):
-        rescore.run(root / "evals", "run-2026-04-23-1700")
-
-
-def test_rescore_scope_dict_written(tmp_path, monkeypatch):
-    """Scope field is null for whole-run, {suite} for suite, {suite, task} for task."""
-    root = _write_project(tmp_path)
-    (root / "evals" / "suites" / "my-skill" / "tasks" / "basic.yaml").write_text(
-        dedent(
-            """\
-            kind: execute
-            prompt: x
-            assertions:
-              - judge: x.
-            """
-        )
-    )
-    _write_run(
-        root,
-        "run-2026-04-23-1800",
-        "my-skill",
-        "basic",
-        1,
-        final_output="x",
-        initial_report_ts="2026-04-23-180000",
-        initial_attempts=[],
-    )
+def test_a_known_issue_is_kept_with_a_carried_over_verdict(evals, monkeypatch):
+    write_run(evals, RUN, entry(verdict="timeout", known_issue="#42"))
     _stub_judge(monkeypatch, {})
-    monkeypatch.chdir(root)
+    rescore.run(evals, RUN)
+    assert _rescored(evals)["t", 1]["known_issue"] == "#42"
 
-    rescore.run(root / "evals", "run-2026-04-23-1800::my-skill::basic")
-    reports = sorted((root / "evals/runs/run-2026-04-23-1800/reports").glob("*.json"))
-    assert json.loads(reports[-1].read_text())["scope"] == {
-        "suite": "my-skill",
-        "task": "basic",
+
+def test_an_attempt_that_cannot_be_graded_is_an_error_of_its_own(
+    evals, monkeypatch, capsys
+):
+    _write_task(evals, "judge: x.")
+    run = write_run(evals, RUN, *(entry(attempt=n) for n in range(1, 6)))
+    # The worker crashed, leaving nothing to archive.
+    write_report(
+        evals,
+        RUN,
+        "2026-04-23-150000",
+        *(entry(attempt=n) for n in range(1, 6)),
+        entry(attempt=6, verdict="error"),
+    )
+    run.attempt_json("s", "t", 2).unlink()
+    run.trajectory_json("s", "t", 3).unlink()
+    write_attempt(evals, RUN, attempt=4, output="An odd reply.")
+    calls = _stub_judge(monkeypatch, {"An odd reply.": RuntimeError("judge is down")})
+
+    assert rescore.run(evals, RUN) == 1
+    assert _verdicts(evals) == {
+        ("t", 1): "pass",
+        ("t", 2): "error",
+        ("t", 3): "error",
+        ("t", 4): "error",
+        ("t", 5): "pass",
+        ("t", 6): "error",
     }
+    assert len(calls) == 2  # attempt 5 ended like attempt 1, so it hits the cache
+    err = capsys.readouterr().err
+    assert "scoring error s::t attempt-2: " in err
+    assert "needs both attempt.json and trajectory.json" in err
+    assert "scoring error s::t attempt-4: RuntimeError('judge is down')" in err
+
+
+def test_a_judge_without_a_reply_is_an_error(evals, monkeypatch):
+    _write_task(evals, "judge: x.")
+    write_run(evals, RUN, entry())
+    _stub_judge(monkeypatch, {"do the thing": " "})
+    assert rescore.run(evals, RUN) == 1
+    assert _verdicts(evals) == {("t", 1): "error"}
+
+
+def test_running_out_of_rate_limit_retries_ends_the_rescore(evals, monkeypatch):
+    _write_task(evals, "judge: x.")
+    run = write_run(evals, RUN, entry())
+    _stub_judge(monkeypatch, {"do the thing": RateLimitExhausted("slow down")})
+    with pytest.raises(RateLimitExhausted):
+        rescore.run(evals, RUN)
+    assert len(list(run.reports_dir.iterdir())) == 1
+
+
+def test_an_interrupted_run_can_be_rescored(evals, monkeypatch):
+    """Such a run has archived attempts but no report."""
+    _write_task(evals, "judge: x.")
+    run = write_run(evals, RUN)
+    write_attempt(evals, RUN)
+    # Not one of ours.
+    (run.artifacts_dir / "s" / "t" / "attempt-1.bak").mkdir()
+    for path in run.reports_dir.iterdir():
+        path.unlink()
+    _stub_judge(monkeypatch, {})
+    assert rescore.run(evals, RUN) == 0
+    assert _verdicts(evals) == {("t", 1): "pass"}
+
+
+def test_exit_code_is_that_of_a_run(evals, monkeypatch):
+    """Neither a known issue nor a reality check fails the command."""
+    _write_task(evals, "judge: x.", known_issue="'#42'")
+    write_run(evals, RUN, entry())
+    _stub_judge(monkeypatch, {"x.": "NO"})
+    assert rescore.run(evals, RUN) == 0
+    assert _verdicts(evals) == {("t", 1): "known_issue"}
+
+    _write_task(evals, "judge: x.")
+    assert rescore.run(evals, RUN) == 1
+    write_run(evals, RUN, entry(), mode="without-skill")
+    assert rescore.run(evals, RUN) == 0
+    assert _verdicts(evals) == {("t", 1): "fail"}
+
+
+def test_assertions_are_graded_for_the_harness_that_ran(evals, monkeypatch):
+    _write_task(evals, "{judge: x., providers: [claude_code]}")
+    write_run(evals, RUN, entry(), provider="codex_cli")
+    calls = _stub_judge(monkeypatch, {})
+    assert rescore.run(evals, RUN) == 0
+    assert _rescored(evals)["t", 1]["assertions"][0]["skipped_reason"]
+    assert calls == []
+
+
+def test_the_run_is_seen_whole_after_a_rescore_of_one_task(evals, monkeypatch):
+    for task in ("t", "other"):
+        _write_task(evals, "judge: x.", task=task)
+    write_run(evals, RUN, entry(verdict="fail"), entry("other", verdict="fail"))
+    _stub_judge(monkeypatch, {})
+    assert rescore.run(evals, f"{RUN}::s::t") == 0
+
+    latest = load_run(evals, RUN).latest_report
+    assert latest is not None
+    assert [(a["task"], a["verdict"]) for a in latest.attempts] == [
+        ("other", "fail"),
+        ("t", "pass"),
+    ]

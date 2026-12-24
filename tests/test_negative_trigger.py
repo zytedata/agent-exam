@@ -119,3 +119,52 @@ def test_skill_detection_still_works_in_negative_mode():
     assert s.kill_signal.is_set()
     assert s.detected_skill is not None
     assert s.detected_skill.skill_name == "scrape-scrapy-cloud"
+
+
+def _stream(state: StreamState, *events: dict) -> None:
+    for event in events:
+        _emit(state, {"type": "stream_event", "event": event})
+
+
+def _tool_use(name: str, partial_json: str = "") -> list[dict]:
+    """The stream of a message that calls one tool."""
+    return [
+        {
+            "type": "content_block_start",
+            "content_block": {"type": "tool_use", "name": name, "id": "t1"},
+        },
+        {
+            "type": "content_block_delta",
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        },
+        {"type": "content_block_stop"},
+        {"type": "message_stop"},
+    ]
+
+
+def test_reading_a_file_first_leaves_the_decision_open():
+    """The message that calls `Read` ends before the agent has seen the file,
+    which can be what makes it pick a skill."""
+    s = _state()
+    _stream(s, *_tool_use("Read", '{"file_path": "/x/CHANGES.md"}'))
+    assert not s.kill_signal.is_set()
+
+    _stream(s, *_tool_use("Skill", '{"skill": "github-release"}'))
+    assert s.kill_signal.is_set()
+    assert s.detected_skill.skill_name == "github-release"
+
+
+def test_answering_after_a_read_settles():
+    s = _state()
+    _stream(s, *_tool_use("Read", '{"file_path": "/x/CHANGES.md"}'))
+    _stream(s, {"type": "message_stop"})
+    assert s.kill_signal.is_set()
+    assert s.detected_skill is None
+
+
+def test_the_first_skill_is_the_one_detected():
+    """The process can go on streaming for a moment after the kill signal."""
+    s = _state()
+    _stream(s, *_tool_use("Skill", '{"skill": "first"}'))
+    _stream(s, *_tool_use("Skill", '{"skill": "second"}'))
+    assert s.detected_skill.skill_name == "first"

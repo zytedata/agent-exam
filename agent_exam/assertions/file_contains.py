@@ -3,10 +3,11 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from pydantic import StrictBool, model_validator
+from pydantic import Field, StrictBool, model_validator
 
 from .._models import _StrictModel
 from ..schemas import AssertionResult, RunResult
+from ._shared import CwdPath
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -15,8 +16,8 @@ if TYPE_CHECKING:
 class FileContainsConfig(_StrictModel):
     """`file_contains: {path: ..., pattern: ..., regex?: false}`."""
 
-    path: str
-    pattern: str
+    path: CwdPath
+    pattern: str = Field(min_length=1)
     # StrictBool — lax `bool` would coerce YAML-style "yes"/"no" strings.
     regex: StrictBool = False
 

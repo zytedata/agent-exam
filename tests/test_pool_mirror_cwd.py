@@ -75,3 +75,73 @@ def test_mirror_cwd_survives_dangling_symlinks(tmp_path):
 
     assert (dst / "output.txt").read_text() == "agent output"
     assert not (dst / "half-built" / "lib64").exists()
+
+
+def _links(root):
+    return {
+        str(path.relative_to(root)): path.readlink().as_posix()
+        for path in sorted(root.rglob("*"))
+        if path.is_symlink()
+    }
+
+
+def test_mirror_cwd_keeps_symlinks_to_what_it_archives(tmp_path):
+    """They have to lead somewhere in the archive, which outlives the cwd."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+
+    (src / "dist" / "v1").mkdir(parents=True)
+    (src / "dist" / "v1" / "notes.md").write_text("notes")
+    (src / "AGENTS.md").write_text("instructions")
+    (src / "CLAUDE.md").symlink_to("AGENTS.md")
+    (src / "ABSOLUTE.md").symlink_to(src / "AGENTS.md")
+    (src / "dist" / "latest").symlink_to("v1")
+
+    _mirror_cwd(src, dst)
+
+    assert _links(dst) == {
+        "ABSOLUTE.md": "AGENTS.md",
+        "CLAUDE.md": "AGENTS.md",
+        "dist/latest": "v1",
+    }
+    assert (dst / "CLAUDE.md").read_text() == "instructions"
+    assert (dst / "dist" / "latest" / "notes.md").read_text() == "notes"
+
+
+def test_mirror_cwd_survives_symlink_cycles(tmp_path):
+    """Workspace packages that depend on each other are linked in a circle."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    for name, other in ("ab", "ba"):
+        modules = src / "packages" / name / "node_modules"
+        modules.mkdir(parents=True)
+        (modules / other).symlink_to(f"../../{other}")
+    (src / "itself").symlink_to("itself")
+    (src / "here").symlink_to(".")
+
+    _mirror_cwd(src, dst)
+
+    assert _links(dst) == {
+        "here": ".",
+        "packages/a/node_modules/b": "../../b",
+        "packages/b/node_modules/a": "../../a",
+    }
+
+
+def test_mirror_cwd_copies_what_symlinks_bring_in(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    outside = tmp_path / "outside"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "data.txt").write_text("data")
+    (outside / "again").symlink_to(".")
+    src.mkdir()
+    (src / "brought-in").symlink_to(outside)
+
+    _mirror_cwd(src, dst)
+
+    assert _links(dst) == {}
+    assert sorted(p.name for p in (dst / "brought-in").iterdir()) == [
+        "data.txt",
+        "nested",
+    ]

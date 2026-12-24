@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -68,6 +70,27 @@ def git_init(root: Path, gitignore: str = "", commit: bool = False) -> None:
             ],
             check=True,
         )
+
+
+@pytest.fixture
+def fake_cli(tmp_path, monkeypatch):
+    """Put a stand-in for an agent CLI on `PATH`.
+
+    ``fake_cli("claude", source)`` installs the Python *source* under that
+    name, so that a test runs an adapter against a process that behaves, and
+    misbehaves, like a real one.
+    """
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def install(name: str, source: str) -> Path:
+        path = bin_dir / name
+        path.write_text(f"#!{sys.executable}\n{textwrap.dedent(source)}")
+        path.chmod(0o755)
+        return path
+
+    return install
 
 
 @pytest.fixture

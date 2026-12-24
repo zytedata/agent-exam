@@ -78,12 +78,14 @@ def test_runner_without_skill_drops_trigger_tasks(tmp_path, monkeypatch):
     root = tmp_path / "proj"
     (root / "evals" / "suites" / "skill-a" / "tasks").mkdir(parents=True)
     (root / "evals" / "fixtures").mkdir(parents=True)
+    (root / "skills" / "skill-a").mkdir(parents=True)
+    (root / "skills" / "skill-a" / "SKILL.md").write_text("# skill-a")
     (root / "pyproject.toml").write_text('[tool.agent-exam]\nevals_dir = "evals"\n')
     (root / "evals" / "config.yaml").write_text(
         dedent(
             """\
             default_harness: dummy
-            skills_dirs: []
+            skills_dirs: [./skills]
             providers:
               dummy:
                 judge_model: haiku
@@ -154,12 +156,16 @@ def test_runner_without_skill_uses_evaluated_skills_from_suite_yml(
     root = tmp_path / "proj"
     (root / "evals" / "suites" / "skill-a" / "tasks").mkdir(parents=True)
     (root / "evals" / "fixtures").mkdir(parents=True)
+    (root / "skills" / "skill-a").mkdir(parents=True)
+    (root / "skills" / "skill-a" / "SKILL.md").write_text("# skill-a")
+    (root / "skills" / "skill-a-internal").mkdir(parents=True)
+    (root / "skills" / "skill-a-internal" / "SKILL.md").write_text("# skill-a-internal")
     (root / "pyproject.toml").write_text('[tool.agent-exam]\nevals_dir = "evals"\n')
     (root / "evals" / "config.yaml").write_text(
         dedent(
             """\
             default_harness: dummy
-            skills_dirs: []
+            skills_dirs: [./skills]
             providers:
               dummy:
                 judge_model: haiku

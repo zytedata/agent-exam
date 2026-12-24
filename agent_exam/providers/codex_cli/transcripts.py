@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ...clock import epoch_seconds
 from ...errors import FrameworkError
 from ...mcp import canonical_tool_server, join_canonical_tool_name
 from ...schemas import (
@@ -21,13 +22,15 @@ from ...schemas import (
 )
 from ...trajectory_walk import iter_tool_calls, record_detected_tool, walk_turns
 from .paths import codex_home
-from .stream_parser import StreamState, _skill_detection_from_item
+from .stream_parser import StreamState, skills_read
 
 _EXPLICIT_SKILL_RE = re.compile(
     r"<skill>\s*<name>(?P<name>[^<]+)</name>\s*<path>(?P<path>[^<]+)</path>",
     re.DOTALL,
 )
-_EXIT_CODE_RE = re.compile(r"process exited with code (\d+)")
+_EXIT_CODE_RE = re.compile(
+    r"^(?:process exited with code|exit code:) (-?\d+)", re.IGNORECASE | re.MULTILINE
+)
 _PERMISSION_DENIAL_PATTERNS = (
     "operation not permitted",
     "permission denied",
@@ -36,6 +39,36 @@ _PERMISSION_DENIAL_PATTERNS = (
     "command denied by sandbox",
     "denied by sandbox",
 )
+# What Codex answers in place of a result when a call did not run to its end.
+_FAILED_CALLS = (
+    (re.compile(r"\A(?:Wall time: .*\n)?aborted by user"), "aborted"),
+    (
+        re.compile(
+            r"\A(?:(?:exec_command failed for )?`.*` rejected: "
+            r"|exec_command failed for .*"
+            r"(?:approval required by policy|rejected by user)"
+            r"|approval required by policy|approval policy is .*reject command"
+            r"|patch rejected|exec command rejected by user"
+            r"|Network access .*blocked by policy|MCP tool call blocked"
+            r"|user (?:rejected|cancelled) MCP tool call)",
+            re.DOTALL,
+        ),
+        "permission_denied",
+    ),
+    (
+        re.compile(
+            r"\A(?:apply_patch verification failed"
+            r"|failed to parse function arguments|unsupported call: )"
+        ),
+        "rejected",
+    ),
+    (
+        re.compile(r"\A(?:(?:exec_command|write_stdin) failed|execution error: )"),
+        "error",
+    ),
+)
+# Tools that report the exit code of a command.
+_EXIT_CODE_TOOLS = ("command_execution", "write_stdin", "apply_patch")
 
 
 def build_run_result(
@@ -46,21 +79,18 @@ def build_run_result(
     raw_transcript_path: Path | None = None,
     user_prompt: str | None = None,
     model: str | None = None,
-    allow_minimal_trigger_result: bool = False,
+    interrupted: bool = False,
     env: dict[str, str] | None = None,
 ) -> RunResult:
-    try:
-        session = _load_session_snapshot(state.thread_id, env=env)
-    except FrameworkError:
-        if not allow_minimal_trigger_result:
-            raise
-        # A killed-on-skill trigger run can leave a spawned subagent's
-        # session unflushed; the minimal result below only needs the
-        # stream-detected skill, not a fully attached subagent tree.
-        session = None
+    """Build a RunResult from the session transcripts Codex wrote.
+
+    An *interrupted* run, one that was killed, may not have got to writing them
+    all: what is missing is then left out rather than an error.
+    """
+    session = _load_session_snapshot(state.thread_id, interrupted, env=env)
     if session is None or not session.trajectory:
-        if allow_minimal_trigger_result:
-            return _build_minimal_trigger_result(
+        if interrupted:
+            return _build_minimal_result(
                 state,
                 wall_time_seconds=wall_time_seconds,
                 stream_detected_skill=stream_detected_skill,
@@ -99,7 +129,7 @@ def build_run_result(
     )
 
 
-def _build_minimal_trigger_result(
+def _build_minimal_result(
     state: StreamState,
     wall_time_seconds: float,
     stream_detected_skill: SkillInvocation | None,
@@ -139,12 +169,12 @@ def _build_minimal_trigger_result(
             wall_time_seconds=wall_time_seconds,
             tokens=tokens,
             cost_usd=None,
-            peak_context=state.input_tokens + state.output_tokens,
+            peak_context=0,
             turn_count=1,
             n_tool_calls=sum(1 for _ in iter_tool_calls(trajectory)),
             raw={
                 "reasoning_output_tokens": state.reasoning_output_tokens,
-                "minimal_trigger_result": True,
+                "minimal_result": True,
             },
         ),
         raw_transcript_path=raw_transcript_path,
@@ -161,10 +191,10 @@ def _tokens_from_usage(usage: dict) -> Tokens:
 
 
 def _context_from_usage(usage: dict) -> int:
-    return (
-        int(usage.get("input_tokens") or 0)
-        + int(usage.get("output_tokens") or 0)
-        + int(usage.get("reasoning_output_tokens") or 0)
+    """The size of the context after a model call with this *usage*."""
+    return int(
+        usage.get("total_tokens")
+        or (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
     )
 
 
@@ -203,6 +233,7 @@ def _add_session_metrics(
 
 def _load_session_snapshot(
     thread_id: str | None,
+    interrupted: bool,
     visited: set[str] | None = None,
     env: dict[str, str] | None = None,
 ) -> _SessionSnapshot | None:
@@ -215,23 +246,12 @@ def _load_session_snapshot(
     path = _find_session_path(thread_id, env=env)
     if path is None:
         return None
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    events: list[dict] = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+    events = _read_events(path)
 
     model = _session_model(events)
     trajectory = _session_trajectory(events)
     metrics = _session_metrics(events, path)
-    child_metrics = _attach_session_subagents(trajectory, visited, env=env)
+    child_metrics = _attach_session_subagents(trajectory, interrupted, visited, env=env)
     _add_session_metrics(metrics, child_metrics)
     return _SessionSnapshot(
         thread_id=thread_id,
@@ -242,8 +262,29 @@ def _load_session_snapshot(
     )
 
 
+def _read_events(path: Path) -> list[dict]:
+    """The events of a session transcript, as far as Codex wrote it out: a
+    killed run can leave its last line cut off anywhere, even mid-character."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return []
+    events = []
+    for line in data.split(b"\n"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
 def _attach_session_subagents(
-    trajectory: list[Turn], visited: set[str], env: dict[str, str] | None = None
+    trajectory: list[Turn],
+    interrupted: bool,
+    visited: set[str],
+    env: dict[str, str] | None = None,
 ) -> _SessionMetrics:
     metrics = _SessionMetrics(tokens=Tokens(), session_paths=[])
     for block in iter_tool_calls(trajectory, include_subagents=False):
@@ -256,8 +297,10 @@ def _attach_session_subagents(
         for child_id in receiver_ids:
             if not isinstance(child_id, str):
                 continue
-            child = _load_session_snapshot(child_id, visited, env=env)
+            child = _load_session_snapshot(child_id, interrupted, visited, env=env)
             if child is None or not child.trajectory:
+                if interrupted:
+                    continue
                 raise FrameworkError(
                     "Codex subagent session transcript missing or empty "
                     f"(thread_id={child_id})"
@@ -298,17 +341,7 @@ def find_session_explicit_skill_invocation(
     path = _find_session_path(thread_id, env=env)
     if path is None:
         return None
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for event in _read_events(path):
         for inv in _explicit_skill_invocations_from_event(event):
             return inv
     return None
@@ -336,7 +369,7 @@ def _session_trajectory(events: list[dict]) -> list[Turn]:
             continue
         event_type = event.get("type")
         payload_type = payload.get("type")
-        ts = _session_ts(event)
+        ts = epoch_seconds(event.get("timestamp"))
 
         if event_type == "event_msg" and payload_type == "task_started":
             started_at = payload.get("started_at")
@@ -365,10 +398,18 @@ def _session_trajectory(events: list[dict]) -> list[Turn]:
             continue
 
         if event_type == "event_msg" and payload_type == "token_count":
-            usage = _session_total_usage(payload)
-            if usage:
-                assistant.set_tokens(_tokens_from_usage(usage))
-                assistant.set_context(_context_from_usage(usage))
+            total = _session_usage(payload, "total_token_usage")
+            if total:
+                assistant.set_tokens(_tokens_from_usage(total))
+            last = _session_usage(payload, "last_token_usage")
+            if last:
+                assistant.set_context(_context_from_usage(last))
+            continue
+
+        if event_type == "event_msg" and payload_type == "mcp_tool_call_end":
+            status = _mcp_failure_status(payload)
+            if status is not None:
+                assistant.failed_mcp_calls[payload.get("call_id")] = status
             continue
 
         if event_type != "response_item":
@@ -414,6 +455,9 @@ class _SessionAssistantBuilder:
         self.tokens: Tokens | None = None
         self.context: int | None = None
         self.skill_invocations: list[SkillInvocation] = []
+        # Call id -> status. The output an MCP call leaves for the model does
+        # not tell a failure from a result.
+        self.failed_mcp_calls: dict[Any, str] = {}
         self._pending_tool_indexes: dict[str, int] = {}
 
     def add_text(self, text: str) -> None:
@@ -476,6 +520,11 @@ class _SessionAssistantBuilder:
     def build(self) -> Turn | None:
         if not self.content and not self.skill_invocations:
             return None
+        for block in self.content:
+            if isinstance(block, ToolCallBlock):
+                block.status = self.failed_mcp_calls.get(
+                    block.tool_use_id, block.status
+                )
         return Turn(
             role="assistant",
             content=self.content,
@@ -509,8 +558,7 @@ def _session_tool_call_from_payload(
 def _complete_session_tool_call(
     pending: ToolCallBlock, payload: dict, completed_at: float | None
 ) -> ToolCallBlock:
-    output = payload.get("output")
-    result = output if isinstance(output, str) else json.dumps(output, default=str)
+    result = _session_tool_result(payload)
     input_data = dict(pending.input)
     _fill_session_tool_result_metadata(pending.name, input_data, result)
     duration_ms = None
@@ -534,8 +582,7 @@ def _session_tool_result_without_call(
     call_id = payload.get("call_id")
     if not isinstance(call_id, str):
         call_id = ""
-    output = payload.get("output")
-    result = output if isinstance(output, str) else json.dumps(output, default=str)
+    result = _session_tool_result(payload)
     return ToolCallBlock(
         tool_use_id=call_id,
         name="tool_result",
@@ -546,36 +593,64 @@ def _session_tool_result_without_call(
     )
 
 
+def _session_tool_result(payload: dict) -> str:
+    key = "tools" if payload.get("type") == "tool_search_output" else "output"
+    output = payload.get(key)
+    return output if isinstance(output, str) else json.dumps(output, default=str)
+
+
 def _session_tool_status(name: str, result: str) -> str:
-    if name != "command_execution":
-        return "ok"
-    low = result.lower()
-    # The exit-code header always precedes the command's own captured
-    # stdout/stderr, so the first match is authoritative — this avoids
-    # both false positives (a successful command whose output happens to
-    # mention "permission denied") and false negatives (a failing command
-    # whose output happens to mention "exited with code 0").
-    match = _EXIT_CODE_RE.search(low)
-    if match:
-        if match.group(1) == "0":
-            return "ok"
-        return "permission_denied" if _is_session_permission_denial(low) else "error"
-    return "permission_denied" if _is_session_permission_denial(low) else "ok"
-
-
-def _is_session_permission_denial(low_result: str) -> bool:
-    if any(pattern in low_result for pattern in _PERMISSION_DENIAL_PATTERNS):
-        return True
-    return (
-        "approval policy is" in low_result
-        and "ask for escalated permissions" in low_result
+    denied = name in _EXIT_CODE_TOOLS and any(
+        pattern in result.lower() for pattern in _PERMISSION_DENIAL_PATTERNS
     )
+    exit_code = _exit_code(result) if name in _EXIT_CODE_TOOLS else None
+    if exit_code is not None:
+        if exit_code == 0:
+            return "ok"
+        return "permission_denied" if denied else "error"
+    if "\nOutput:" in result:
+        # The result of a call that has no exit code, or none yet.
+        return "ok"
+    return "permission_denied" if denied else _failed_call_status(result) or "ok"
+
+
+def _exit_code(result: str) -> int | None:
+    """The exit code in what a shell tool reports ahead of the output of the
+    command itself, which can mention exit codes of its own."""
+    match = _EXIT_CODE_RE.search(result.partition("\nOutput:")[0])
+    if match:
+        return int(match[1])
+    try:
+        return int(json.loads(result)["metadata"]["exit_code"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _failed_call_status(message: str) -> str | None:
+    return next((s for pattern, s in _FAILED_CALLS if pattern.search(message)), None)
+
+
+def _mcp_failure_status(payload: dict) -> str | None:
+    """How the MCP call of an ``mcp_tool_call_end`` event failed, if it did."""
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return None
+    if "Err" in result:
+        return _failed_call_status(str(result["Err"])) or "error"
+    answer = result.get("Ok")
+    return "error" if isinstance(answer, dict) and answer.get("isError") else None
 
 
 def _normalize_session_tool_name(name: Any) -> str:
     # All of Codex's shell-exec variants normalize to a single name so tool
     # assertions are stable regardless of which one a model/version emits.
-    if name in ("exec_command", "unified_exec", "local_shell", "shell"):
+    if name in (
+        "exec_command",
+        "unified_exec",
+        "local_shell",
+        "shell",
+        "shell_command",
+    ):
         return "command_execution"
     if name == "wait_agent":
         return "wait"
@@ -597,8 +672,11 @@ def _session_tool_input(name: str, raw_arguments: Any) -> dict[str, Any]:
         args = {}
     if not isinstance(args, dict):
         args = {"arguments": args}
-    if name == "command_execution" and "cmd" in args and "command" not in args:
-        args["command"] = args["cmd"]
+    if name == "command_execution":
+        if "cmd" in args and "command" not in args:
+            args["command"] = args["cmd"]
+        if isinstance(args.get("command"), list):
+            args["command"] = shlex.join(str(part) for part in args["command"])
     if name == "spawn_agent" and "message" in args and "prompt" not in args:
         args["prompt"] = args["message"]
     return args
@@ -607,9 +685,9 @@ def _session_tool_input(name: str, raw_arguments: Any) -> dict[str, Any]:
 def _canonical_tool_call_payload(payload: dict) -> dict:
     """Reshape Codex's dedicated tool-call ResponseItems into the function_call
     shape (name + arguments + call_id) so they flow through the normal tool-call
-    builder. `function_call`/`tool_search_call` go through `_with_namespace`,
-    which qualifies an MCP call's name with its server when the payload
-    carries a `namespace` field.
+    builder. `function_call` goes through `_with_namespace`, which qualifies an
+    MCP call's name with its server when the payload carries a `namespace`
+    field.
 
     `local_shell_call` is the Responses-API shell; it carries an `action`
     (`{type: exec, command: [...]}`) instead of `arguments`, and its result
@@ -620,15 +698,14 @@ def _canonical_tool_call_payload(payload: dict) -> dict:
     ptype = payload.get("type")
     if ptype == "local_shell_call":
         action = payload.get("action") or {}
-        command = action.get("command")
-        if isinstance(command, list):
-            command = " ".join(str(part) for part in command)
         return {
             "type": ptype,
             "name": "local_shell",
-            "arguments": json.dumps({"command": command}),
+            "arguments": {"command": action.get("command")},
             "call_id": payload.get("call_id") or payload.get("id") or "",
         }
+    if ptype == "tool_search_call":
+        return {**payload, "name": "tool_search"}
     if ptype == "custom_tool_call":
         return _with_namespace(
             {
@@ -817,44 +894,31 @@ def _session_text_parts(payload: dict) -> list[str]:
     return parts
 
 
-def _session_total_usage(payload: dict) -> dict | None:
+def _session_usage(payload: dict, key: str) -> dict | None:
+    """One of the two usages a ``token_count`` event reports: that of all model
+    calls so far (``total_token_usage``) or of the last (``last_token_usage``).
+    """
     info = payload.get("info") or {}
-    if not isinstance(info, dict):
-        return None
-    usage = info.get("total_token_usage")
+    usage = info.get(key) if isinstance(info, dict) else None
     return usage if isinstance(usage, dict) else None
 
 
 def _session_metrics(events: list[dict], path: Path) -> _SessionMetrics:
-    tokens = Tokens()
-    reasoning = 0
-    peak_context = 0
+    metrics = _SessionMetrics(tokens=Tokens(), session_paths=[str(path)])
     for event in events:
         payload = event.get("payload") or {}
         if not isinstance(payload, dict) or payload.get("type") != "token_count":
             continue
-        usage = _session_total_usage(payload)
-        if not usage:
-            continue
-        tokens = _tokens_from_usage(usage)
-        reasoning = int(usage.get("reasoning_output_tokens") or 0)
-        peak_context = _context_from_usage(usage)
-    return _SessionMetrics(
-        tokens=tokens,
-        reasoning_output_tokens=reasoning,
-        peak_context=peak_context,
-        session_paths=[str(path)],
-    )
-
-
-def _session_ts(event: dict) -> float | None:
-    ts = event.get("timestamp")
-    if not isinstance(ts, str):
-        return None
-    try:
-        return datetime.fromisoformat(ts).timestamp()
-    except ValueError:
-        return None
+        total = _session_usage(payload, "total_token_usage")
+        if total:
+            metrics.tokens = _tokens_from_usage(total)
+            metrics.reasoning_output_tokens = int(
+                total.get("reasoning_output_tokens") or 0
+            )
+        last = _session_usage(payload, "last_token_usage")
+        if last:
+            metrics.peak_context = max(metrics.peak_context, _context_from_usage(last))
+    return metrics
 
 
 def _extract_stream_skill_invocations(
@@ -868,17 +932,9 @@ def _extract_stream_skill_invocations(
         item = event.get("item") or {}
         if not isinstance(item, dict):
             continue
-        detected = _skill_detection_from_item(item)
-        if not detected:
-            continue
-        skill_name, trigger_kind = detected
-        inv = SkillInvocation(
-            skill_name=skill_name,
-            trigger_kind=trigger_kind,
-            triggered_by_tool_use_id=item.get("id"),
-        )
-        if not _has_invocation(invocations, inv):
-            invocations.append(inv)
+        for inv in _skill_md_reads(item):
+            if not _has_invocation(invocations, inv):
+                invocations.append(inv)
 
     if stream_detected_skill is not None and not _has_invocation(
         invocations, stream_detected_skill
@@ -894,33 +950,25 @@ def _attach_session_skill_invocations(trajectory: list[Turn]) -> None:
         for block in turn.content:
             if not isinstance(block, ToolCallBlock):
                 continue
-            inv = _skill_invocation_from_tool_call(block)
-            if inv is not None and not _has_invocation(turn.skill_invocations, inv):
-                turn.skill_invocations.append(inv)
+            if block.name == "command_execution":
+                for inv in _skill_md_reads(
+                    {**block.input, "type": block.name, "id": block.tool_use_id}
+                ):
+                    if not _has_invocation(turn.skill_invocations, inv):
+                        turn.skill_invocations.append(inv)
             if block.subagent:
                 _attach_session_skill_invocations(block.subagent)
 
 
-def _skill_invocation_from_tool_call(block: ToolCallBlock) -> SkillInvocation | None:
-    if block.name != "command_execution":
-        return None
-    command = block.input.get("command") or block.input.get("cmd")
-    item = {
-        "id": block.tool_use_id,
-        "type": "command_execution",
-        "command": command,
-        "workdir": block.input.get("workdir"),
-        "cwd": block.input.get("cwd"),
-    }
-    detected = _skill_detection_from_item(item)
-    if not detected:
-        return None
-    skill_name, trigger_kind = detected
-    return SkillInvocation(
-        skill_name=skill_name,
-        trigger_kind=trigger_kind,
-        triggered_by_tool_use_id=block.tool_use_id,
-    )
+def _skill_md_reads(item: dict) -> list[SkillInvocation]:
+    return [
+        SkillInvocation(
+            skill_name=name,
+            trigger_kind="skill_md_read",
+            triggered_by_tool_use_id=item.get("id"),
+        )
+        for name in skills_read(item)
+    ]
 
 
 def _has_invocation(
@@ -1004,7 +1052,8 @@ def _build_metrics(
             cache_read=state.cached_input_tokens,
         )
         reasoning_output_tokens = state.reasoning_output_tokens
-        peak_context = state.input_tokens + state.output_tokens
+        # The stream has the usage of all model calls together only.
+        peak_context = 0
         raw = {"reasoning_output_tokens": reasoning_output_tokens}
 
     return Metrics(

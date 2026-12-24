@@ -2,19 +2,24 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from agent_exam.commands._format import (
-    THRESHOLDS,
+    METRICS,
     _visual_width,
-    delta_marker,
+    fmt_attempt_ratio,
     fmt_cost,
     fmt_ctx,
+    fmt_deltas,
     fmt_iso_age,
     fmt_pass_ratio,
+    fmt_spread,
     fmt_wall,
     iso_duration,
     render_table,
 )
 from agent_exam.commands.show import _render_assertion
+from agent_exam.report_compare import THRESHOLDS, delta_marker
 
 
 def test_fmt_cost():
@@ -48,6 +53,7 @@ def test_delta_marker_above_threshold():
 def test_delta_marker_new_and_gone():
     assert delta_marker(10, None, "cost_usd") == "new"
     assert delta_marker(None, 10, "cost_usd") == "gone"
+    assert delta_marker(0, None, "cost_usd") == ""
 
 
 def test_delta_marker_zero_old():
@@ -77,6 +83,22 @@ def test_render_table_pads_columns():
 
 def test_thresholds_shape():
     assert set(THRESHOLDS) == {"cost_usd", "peak_context", "wall_time_seconds"}
+    assert set(METRICS) == set(THRESHOLDS)
+
+
+def test_fmt_deltas_names_what_changed():
+    old = {"cost_usd": 0.01, "peak_context": 1000, "wall_time_seconds": 10}
+    new = {"cost_usd": 0.02, "peak_context": 1010, "wall_time_seconds": 5}
+    assert fmt_deltas(new, old) == "cost +100%, wall -50%"
+    assert fmt_deltas(old, old) == ""
+
+
+def test_fmt_spread():
+    assert fmt_spread([], fmt_cost) == fmt_cost(None)
+    assert fmt_spread([10.0], fmt_wall) == "10.0s"
+    assert fmt_spread([10.0, 10.0], fmt_wall) == "10.0s"
+    assert fmt_spread([30, 10, 14], fmt_wall) == "14.0s (10.0s–30.0s)"
+    assert fmt_spread([100, 201], fmt_ctx) == "150 (100–201)"
 
 
 # --- fmt_pass_ratio + render_table ANSI handling ---------------------------
@@ -153,6 +175,35 @@ def test_pass_ratio_excludes_known_issue_from_ratio():
     assert "4/4" in out
     assert "+1 xpass" in out
     assert "\x1b[32m" in out  # green — ungated all passed
+
+
+def test_pass_ratio_tells_a_known_failure_from_an_unexpected_pass():
+    known = [{**_assertion(passed), "known_issue": "#42"} for passed in (False, True)]
+    entry = {"verdict": "pass", "assertions": [_assertion(True), *known[:1]]}
+    assert "1/1 +1 xfail\x1b" in fmt_pass_ratio(entry)
+    entry["assertions"] = [_assertion(True), *known]
+    assert "1/1 +1 xfail, +1 xpass\x1b" in fmt_pass_ratio(entry)
+
+
+def test_pass_ratio_counts_a_skipped_known_issue_once():
+    skipped = {**_assertion(True), "known_issue": "#42", "skipped_reason": "provider"}
+    entry = {"verdict": "pass", "assertions": [_assertion(True), skipped]}
+    assert "1/1 1 skipped\x1b" in fmt_pass_ratio(entry)
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "text", "color"),
+    [
+        (["pass", "pass"], "2/2", 32),
+        (["pass", "fail", "timeout", "error"], "1/4", 33),
+        (["fail", "error"], "0/2", 31),
+        (["pass", "known_issue"], "1/1 +1 known", 32),
+        (["known_issue", "unexpected_pass"], "2 known", 33),
+    ],
+)
+def test_attempt_ratio(verdicts, text, color):
+    out = fmt_attempt_ratio([{"verdict": v} for v in verdicts])
+    assert out == f"\x1b[{color}m{text}\x1b[0m"
 
 
 def test_pass_ratio_excludes_skipped_from_ratio():

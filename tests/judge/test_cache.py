@@ -1,47 +1,19 @@
 from __future__ import annotations
 
-from fixtures.canned_run_result import assistant_turn, text, user_turn
-
-from agent_exam.judge.cache import (
-    JudgeCache,
-    agent_output_hash,
-    cwd_hash,
-    key_for,
-    key_for_judge_agent,
-    tools_signature,
-)
+from agent_exam.judge.cache import JudgeCache, cwd_hash, key_for, tools_signature
 
 
 def test_key_is_stable_deterministic():
-    k1 = key_for("criterion", "outputhash", "claude-haiku-4-5")
-    k2 = key_for("criterion", "outputhash", "claude-haiku-4-5")
+    k1 = key_for("prompt", "claude_code", "claude-haiku-4-5")
+    k2 = key_for("prompt", "claude_code", "claude-haiku-4-5")
     assert k1 == k2
 
 
 def test_key_changes_on_any_field():
-    base = key_for("c", "o", "m")
-    assert base != key_for("c!", "o", "m")
-    assert base != key_for("c", "o!", "m")
-    assert base != key_for("c", "o", "m!")
-
-
-def test_agent_output_hash_uses_last_assistant_text():
-    t1 = [
-        user_turn("u"),
-        assistant_turn(text("first")),
-    ]
-    t2 = [
-        user_turn("u"),
-        assistant_turn(text("first")),
-        assistant_turn(text("different")),
-    ]
-    assert agent_output_hash(t1) != agent_output_hash(t2)
-
-
-def test_agent_output_hash_stable_for_same_text():
-    t1 = [assistant_turn(text("hello"))]
-    t2 = [user_turn("u"), assistant_turn(text("hello"))]
-    assert agent_output_hash(t1) == agent_output_hash(t2)
+    base = key_for("p", "h", "m")
+    assert base != key_for("p!", "h", "m")
+    assert base != key_for("p", "h!", "m")
+    assert base != key_for("p", "h", "m!")
 
 
 def test_cache_roundtrip(tmp_path):
@@ -132,14 +104,8 @@ def test_tools_signature_differs_on_membership():
     )
 
 
-def test_key_for_judge_agent_namespaced_from_judge():
-    """Judge and judge_agent keys must not collide on identical inputs."""
-    plain = key_for("crit", "out", "model")
-    agent = key_for_judge_agent("crit", "out", "anycwd", "anytools", "model")
-    assert plain != agent
-
-
-def test_key_for_judge_agent_varies_on_cwd_and_tools():
-    base = key_for_judge_agent("c", "o", "cwd1", "tools1", "m")
-    assert base != key_for_judge_agent("c", "o", "cwd2", "tools1", "m")
-    assert base != key_for_judge_agent("c", "o", "cwd1", "tools2", "m")
+def test_key_varies_on_the_environment_of_an_agentic_judge():
+    base = key_for("p", "h", "m", "cwd1", "tools1")
+    assert base != key_for("p", "h", "m")
+    assert base != key_for("p", "h", "m", "cwd2", "tools1")
+    assert base != key_for("p", "h", "m", "cwd1", "tools2")

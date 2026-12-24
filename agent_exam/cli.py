@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 import sys
 
 import click
@@ -271,7 +272,9 @@ def doctor_cmd(no_llm: bool, provider: str | None) -> None:
     help="Harness to invoke. Defaults to default_harness in config.",
 )
 @click.option("--model", default="", help="Model id or alias.")
-@click.option("-k", "k", type=int, default=1, help="Attempts per task.")
+@click.option(
+    "-k", "k", type=click.IntRange(min=1), default=1, help="Attempts per task."
+)
 @click.option("-n", "n_parallel", type=int, default=10, help="Parallel attempts.")
 @click.option(
     "--without-skill",
@@ -360,6 +363,10 @@ def main() -> None:
         if reconfigure is not None:
             reconfigure(encoding="utf-8", errors="replace")
 
+    # Unwinds the way Ctrl-C does, so that the agents a run started are
+    # stopped, their credentials removed, and the finished attempts reported.
+    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+
     argv = sys.argv[1:]
     if argv and not argv[0].startswith("-") and argv[0] not in RESERVED_VERBS:
         argv = ["run", *argv]
@@ -374,8 +381,7 @@ def main() -> None:
     except AgentExamError as exc:
         click.echo(f"error: {exc}", err=True)
         sys.exit(exc.exit_code)
-    except KeyboardInterrupt:
+    except click.exceptions.Abort:
+        # What click makes of a KeyboardInterrupt.
         click.echo("interrupted", err=True)
         sys.exit(130)
-    except SystemExit:
-        raise

@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
 from agent_exam.providers.dummy import DummyProvider
 from agent_exam.providers.opencode.stream_parser import StreamState, _dispatch
 from agent_exam.trajectory_walk import iter_tool_calls
@@ -56,7 +55,7 @@ def test_copilot_cuts_on_the_requested_call_and_keeps_it():
     from agent_exam.providers.copilot_cli.stream_parser import StreamState, _dispatch
     from agent_exam.providers.copilot_cli.transcripts import build_run_result
 
-    state = StreamState(provider=CopilotCliProvider())
+    state = StreamState()
     state.skill_detection_enabled = True
     state.target_tool = _TARGET
 
@@ -66,6 +65,24 @@ def test_copilot_cuts_on_the_requested_call_and_keeps_it():
     assert state.kill_signal.is_set()
     result = build_run_result(state, wall_time_seconds=0.0)
     assert _names(result.trajectory) == [_TARGET]
+    # The run was cut before the call could return.
+    (call,) = iter_tool_calls(result.trajectory)
+    assert call.status == "aborted"
+    assert [turn.model for turn in result.trajectory] == [None, "gpt-5-mini"]
+
+
+def test_copilot_reads_the_usage_of_the_session():
+    from agent_exam.providers.copilot_cli.stream_parser import StreamState, _dispatch
+    from agent_exam.providers.copilot_cli.transcripts import build_run_result
+
+    event = json.loads(_lines("copilot_mcp_stream.jsonl")[-1])
+    assert event["type"] == "result"
+    event["usage"]["premiumRequests"] = 7
+    state = StreamState()
+    _dispatch(json.dumps(event), state)
+
+    result = build_run_result(state, wall_time_seconds=0.0)
+    assert result.metrics.raw["premium_requests"] == 7
 
 
 def test_opencode_cuts_on_the_tool_part():

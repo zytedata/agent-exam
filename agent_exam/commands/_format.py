@@ -1,20 +1,21 @@
 """Shared formatters for the inspection CLI.
 
-Plain text, fixed-width columns. Stdlib only — no `rich`/`tabulate`. Metric
-delta thresholds are defined once here and reused by `show`, `history`, and
-`diff`.
+Plain text, fixed-width columns. Stdlib only — no `rich`/`tabulate`.
 """
 
 from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from statistics import median
 from typing import TYPE_CHECKING
 
 import click
 
+from ..report_compare import delta_marker
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -22,13 +23,6 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 def _visual_width(s: str) -> int:
     """Length as rendered to a terminal — excludes ANSI escape sequences."""
     return len(_ANSI_RE.sub("", s))
-
-
-THRESHOLDS = {
-    "cost_usd": 0.15,  # ±15%
-    "peak_context": 0.20,  # ±20%
-    "wall_time_seconds": 0.25,  # ±25%
-}
 
 
 def fmt_cost(usd: float | None) -> str:
@@ -49,21 +43,46 @@ def fmt_wall(seconds: float | None) -> str:
     return f"{h}h{m:02d}m"
 
 
-def fmt_ctx(tokens: int | None) -> str:
+def fmt_ctx(tokens: float | None) -> str:
     if tokens is None:
         return "  —  "
     if tokens < 1000:
-        return f"{tokens}"
+        return f"{tokens:.0f}"
     if tokens < 1_000_000:
         return f"{tokens / 1000:.1f}k"
     return f"{tokens / 1_000_000:.1f}M"
+
+
+METRICS = {
+    "cost_usd": ("cost", fmt_cost),
+    "peak_context": ("ctx", fmt_ctx),
+    "wall_time_seconds": ("wall", fmt_wall),
+}
+"""How to call and print each metric that is compared between runs."""
+
+
+def fmt_deltas(new: dict, old: dict) -> str:
+    """The metrics that changed notably from *old* to *new*, on one line."""
+    markers = {
+        label: delta_marker(new.get(metric), old.get(metric), metric)
+        for metric, (label, _) in METRICS.items()
+    }
+    return ", ".join(f"{label} {marker}" for label, marker in markers.items() if marker)
+
+
+def fmt_spread(values: list[float], fmt: Callable[[float | None], str]) -> str:
+    """The median of *values*, with their range when they differ."""
+    if not values:
+        return fmt(None)
+    low, high = fmt(min(values)), fmt(max(values))
+    middle = fmt(median(values))
+    return middle if low == high else f"{middle} ({low}–{high})"
 
 
 def fmt_iso_age(iso: str, now: datetime | None = None) -> str:
     if not iso:
         return ""
     try:
-        # Accept both "Z" and offset forms.
         ts = datetime.fromisoformat(iso)
     except ValueError:
         return iso
@@ -88,34 +107,6 @@ def iso_duration(started: str, finished: str) -> float | None:
     except ValueError:
         return None
     return (b - a).total_seconds()
-
-
-def delta_marker(new: float | None, old: float | None, metric: str) -> str:
-    """Return a short delta description, or '' if within threshold / missing.
-
-    Example outputs:
-        "" (within threshold)
-        "+42%"
-        "-25%"
-        "new"
-        "gone"
-    """
-    threshold = THRESHOLDS.get(metric)
-    if threshold is None:
-        return ""
-    if new is None and old is None:
-        return ""
-    if old in (None, 0) and new not in (None, 0):
-        return "new"
-    if new in (None, 0) and old not in (None, 0):
-        return "gone"
-    if old is None or old == 0:
-        return ""
-    delta = (new - old) / old  # type: ignore[operator]
-    if abs(delta) < threshold:
-        return ""
-    sign = "+" if delta > 0 else ""
-    return f"{sign}{delta * 100:.0f}%"
 
 
 def render_table(rows: Iterable[list[str]], header: list[str]) -> str:
@@ -151,10 +142,9 @@ def fmt_pass_ratio(attempt_entry: dict) -> str:
     are excluded, matching the verdict logic: their individual outcomes
     don't gate pass/fail.
 
-    When ungated assertions all pass, a `+N` suffix hints at gated
-    assertions so the user knows there's more to look at in the detail
-    view (e.g. `4/4 +1` → check attempt-detail for the known-issue /
-    skipped entry).
+    A suffix counts the excluded ones, so the user knows there's more to
+    look at in the detail view: `+1 xfail` for a known issue that still
+    fails, `+1 xpass` for one that no longer does, `1 skipped`.
 
     Green when every ungated assertion passed, yellow when some did,
     red when none did. Timeout / error verdicts bypass the ratio.
@@ -165,17 +155,17 @@ def fmt_pass_ratio(attempt_entry: dict) -> str:
     if verdict in ("timeout", "error"):
         return click.style(verdict.upper(), fg="red")
     assertions = attempt_entry.get("assertions") or []
-    ungated = [
-        a
-        for a in assertions
-        if not a.get("known_issue") and not a.get("skipped_reason")
-    ]
-    xpass_n = sum(1 for a in assertions if a.get("known_issue"))
-    skipped_n = sum(1 for a in assertions if a.get("skipped_reason"))
+    evaluated = [a for a in assertions if not a.get("skipped_reason")]
+    ungated = [a for a in evaluated if not a.get("known_issue")]
+    known = [a for a in evaluated if a.get("known_issue")]
+    xpass_n = sum(1 for a in known if a.get("pass"))
+    skipped_n = len(assertions) - len(evaluated)
     total = len(ungated)
     passed = sum(1 for a in ungated if a.get("pass"))
     text = f"{passed}/{total}"
     extras = []
+    if len(known) > xpass_n:
+        extras.append(f"+{len(known) - xpass_n} xfail")
     if xpass_n:
         extras.append(f"+{xpass_n} xpass")
     if skipped_n:
@@ -193,3 +183,21 @@ def fmt_pass_ratio(attempt_entry: dict) -> str:
     if passed == 0:
         return click.style(text, fg="red")
     return click.style(text, fg="yellow")
+
+
+def fmt_attempt_ratio(attempt_entries: list[dict]) -> str:
+    """Colored `<passed>/<total>` of whole attempts, in the colors of
+    `fmt_pass_ratio`. Attempts at a task with a known issue don't gate a run,
+    so they are counted apart.
+    """
+    verdicts = [a.get("verdict") for a in attempt_entries]
+    known = sum(v in ("known_issue", "unexpected_pass") for v in verdicts)
+    total = len(verdicts) - known
+    if not total:
+        return click.style(f"{known} known", fg="yellow")
+    passed = verdicts.count("pass")
+    text = f"{passed}/{total}"
+    if known:
+        text += f" +{known} known"
+    color = {total: "green", 0: "red"}.get(passed, "yellow")
+    return click.style(text, fg=color)

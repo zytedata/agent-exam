@@ -18,15 +18,21 @@ shapes:
 The judge is a separate LLM call per assertion. It sees the criterion text, the
 agent's final response in full, and the rest of the transcript — user turns,
 assistant turns, tool calls and results. The transcript is included by default;
-opt out with ``include_trajectory: false`` to grade only on the final response.
+opt out with ``include_trajectory: false`` to grade only on the final response,
+in one assertion or for all of them under ``judge`` in
+:file:`evals/config.yaml`.
 
 It does **not** see the working directory or the content of files the skill
 wrote. For those, use a deterministic assertion (``file_exists``,
 ``file_contains``) when the check is a hard fact, or `judge_agent`_ when it
 needs reading and interpretation across files.
 
+The judge gives its reasoning and then a verdict: ``YES``, ``NO`` or
+``UNCLEAR``. A reply without a verdict counts as ``UNCLEAR``, and a judge that
+ends without any reply makes the attempt an ``error``, not a ``fail``.
+
 The transcript is rendered to the judge with caps: 5,000 characters of text,
-1,000 per tool result, 200 each for tool inputs and thinking, 50 KB in total,
+4,000 each for a tool's input and its result, 200 for thinking, 50 KB in total,
 middle-elided. If your criterion needs reasoning over a long tool output and
 the judge complains about incomplete output, you have hit the cap.
 
@@ -119,9 +125,9 @@ one-shot call — so the rule of thumb holds: deterministic ``file_exists`` and
 transcript reasoning is enough, ``judge_agent`` only when the criterion truly
 needs to interpret file content.
 
-Cache invalidation is wider than ``judge``'s: the verdict cache also keys on
-the working directory's content hash and the read-only tool list, so a change
-to either evicts the entry on the next rescore.
+Verdicts are cached like those of ``judge``, on the whole prompt, the harness
+and the model, and also on the working directory's content hash and the
+read-only tool list. A change to any of them makes the next rescore ask again.
 
 .. _judge-flake:
 

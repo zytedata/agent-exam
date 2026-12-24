@@ -8,6 +8,8 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
+
 from agent_exam.mcp import connection_check
 from agent_exam.providers.claude_code.stream_parser import StreamState, drain_stream
 
@@ -63,14 +65,13 @@ _COPILOT_INIT = {
 
 
 def test_copilot_stream_records_server_statuses():
-    from agent_exam.providers.copilot_cli.provider import CopilotCliProvider
     from agent_exam.providers.copilot_cli.stream_parser import (
         StreamState as CopilotState,
     )
     from agent_exam.providers.copilot_cli.stream_parser import _dispatch
     from agent_exam.providers.copilot_cli.transcripts import build_run_result
 
-    state = CopilotState(provider=CopilotCliProvider())
+    state = CopilotState()
     _dispatch(json.dumps(_COPILOT_INIT), state)
 
     assert state.mcp_server_status == {"files": "connected", "remote": "failed"}
@@ -78,76 +79,78 @@ def test_copilot_stream_records_server_statuses():
     assert result.mcp_server_status == {"files": "connected", "remote": "failed"}
 
 
-# Recorded from `opencode run --print-logs --log-level INFO` over four
-# servers: one of each transport that came up, and one of each that did not.
+# Recorded from `opencode run --standalone --print-logs --log-level info`, with
+# the paths and the ids shortened.
 _OPENCODE_LOGS = """\
-INFO  2026-08-19T08:57:53 +5ms service=mcp key=files type=local found
-INFO  2026-08-19T08:57:53 +5ms service=mcp key=dead type=local found
-INFO  2026-08-19T09:05:57 +6ms service=mcp key=remote type=remote found
-INFO  2026-08-19T09:05:57 +18ms service=mcp key=unreachable type=remote found
-ERROR 2026-08-19T08:57:53 +5ms service=mcp key=dead command=["nope"] \
-error=Executable not found in $PATH: "nope" local mcp startup failed
-INFO  2026-08-19T08:57:55 +1652ms service=mcp key=files mcp stderr: Starting \
-default (STDIO) server...
-INFO  2026-08-19T09:05:58 +387ms service=mcp key=remote \
-transport=StreamableHTTP connected
-INFO  2026-08-19T08:57:55 +74ms service=mcp key=files toolCount=13 create() \
-successfully created client
-INFO  2026-08-19T09:05:58 +129ms service=mcp key=remote toolCount=13 create() \
-successfully created client
-INFO  2026-08-19T08:59:41 +316ms service=file init
+timestamp=2026-12-23T08:58:16.365Z level=INFO run=4c0dfcf5 message="cli starting" \
+version=2.6.7 channel=latest local=false role=cli
+timestamp=2026-12-23T08:58:16.937Z level=WARN run=4c0dfcf5 \
+message="mcp connect failed" server=dead status.status=failed \
+status.error="NotFound: ChildProcess.spawn (no-such-command )" http.span=434 \
+role=server server=dead directory=/work connectionID=e7832738
+timestamp=2026-12-23T08:58:17.075Z level=INFO run=4c0dfcf5 message="mcp connected" \
+server=files tools=2 http.span=572 role=server server=files directory=/work \
+connectionID=f1c53fcd
 """
 
 
-def _opencode_drain(logs: str):
+def _opencode_drain(logs: str, statuses: dict[str, str] | None):
     from agent_exam.providers.dummy import DummyProvider
     from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
 
     state = StreamState(provider=DummyProvider())
+    state.mcp_server_status = statuses
     drain_stderr(io.BytesIO(logs.encode()), state)
     return state
 
 
 def test_opencode_logs_record_server_statuses():
-    """A local server that fails says so; a remote one that fails is never
-    mentioned again, so `found` has to start every server off as failed."""
-    state = _opencode_drain(_OPENCODE_LOGS)
-
-    assert state.mcp_server_status == {
-        "files": "connected",
-        "remote": "connected",
-        "dead": "failed",
-        "unreachable": "failed",
-    }
+    state = _opencode_drain(_OPENCODE_LOGS, {})
+    assert state.mcp_server_status == {"files": "connected", "dead": "failed"}
 
 
 def test_opencode_keeps_routine_logging_out_of_the_stderr_tail():
-    state = _opencode_drain(_OPENCODE_LOGS + "opencode: something broke\n")
+    state = _opencode_drain(_OPENCODE_LOGS + "opencode: something broke\n", {})
     tail = bytes(state.stderr_tail).decode()
 
     assert "something broke" in tail
-    assert "local mcp startup failed" in tail
-    assert "service=file init" not in tail
+    assert "mcp connect failed" in tail
+    assert "level=INFO" not in tail
 
 
-def test_opencode_records_nothing_without_mcp_logs():
-    """`--print-logs` is only passed when servers are attached, so a run
-    without them says nothing either way."""
-    assert _opencode_drain("INFO  service=file init\n").mcp_server_status is None
+def test_opencode_records_no_statuses_of_a_run_without_servers():
+    assert _opencode_drain(_OPENCODE_LOGS, None).mcp_server_status is None
 
 
-def test_opencode_connected_status_does_not_regress_on_a_stray_found_line():
-    """A repeat `found` line for an already-connected server (e.g. a second
-    config read racing the first) must not flip it back to failed."""
-    logs = (
-        "INFO  2026-08-19T08:57:53 +5ms service=mcp key=files type=local found\n"
-        "INFO  2026-08-19T08:57:55 +74ms service=mcp key=files toolCount=13 "
-        "create() successfully created client\n"
-        "INFO  2026-08-19T08:57:56 +1ms service=mcp key=files type=local found\n"
-    )
-    state = _opencode_drain(logs)
+@pytest.mark.parametrize(
+    ("written", "in_tail"),
+    [
+        (b"timest", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=IN", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=INFO run=1", False),
+        (b"timestamp=2026-12-22T10:00:00.000Z level=WARN run=1", True),
+    ],
+)
+def test_opencode_partial_line_waits_for_its_level(written, in_tail):
+    from agent_exam.providers.dummy import DummyProvider
+    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
 
-    assert state.mcp_server_status == {"files": "connected"}
+    state = StreamState(provider=DummyProvider())
+    tail_while_pending = []
+
+    class _Pipe:
+        chunks = iter([written, None])
+
+        def read1(self, size):
+            chunk = next(self.chunks)
+            if chunk is None:
+                tail_while_pending.append(bytes(state.stderr_tail))
+                return b""
+            return chunk
+
+    drain_stderr(_Pipe(), state)
+
+    assert tail_while_pending == [written if in_tail else b""]
 
 
 def test_codex_drops_the_path_alias_warning_from_the_stderr_tail():
@@ -195,31 +198,6 @@ def test_opencode_stderr_tail_captures_bytes_before_a_trailing_newline_arrives()
         thread.join(timeout=2.0)
 
 
-def test_opencode_stderr_tail_withholds_a_partial_routine_prefix():
-    """A partial line that could still turn out to be `INFO `/`DEBUG ` is not
-    flushed until enough of it has arrived to rule that out."""
-    import os
-    import threading
-    import time
-
-    from agent_exam.providers.dummy import DummyProvider
-    from agent_exam.providers.opencode.stream_parser import StreamState, drain_stderr
-
-    read_fd, write_fd = os.pipe()
-    state = StreamState(provider=DummyProvider())
-    thread = threading.Thread(
-        target=drain_stderr, args=(os.fdopen(read_fd, "rb"), state)
-    )
-    thread.start()
-    try:
-        os.write(write_fd, b"INFO")
-        time.sleep(0.1)
-        assert not state.stderr_tail
-    finally:
-        os.close(write_fd)
-        thread.join(timeout=2.0)
-
-
 def test_codex_stderr_tail_captures_bytes_before_a_trailing_newline_arrives():
     """A hung child that writes a diagnostic with no newline yet must not
     leave the tail waiting on one that may never come."""
@@ -227,7 +205,8 @@ def test_codex_stderr_tail_captures_bytes_before_a_trailing_newline_arrives():
     import threading
     import time
 
-    from agent_exam.providers.codex_cli.stream_parser import StreamState, drain_stderr
+    from agent_exam.providers.cli_run import drain_stderr
+    from agent_exam.providers.codex_cli.stream_parser import StreamState
 
     read_fd, write_fd = os.pipe()
     state = StreamState()
@@ -355,3 +334,12 @@ def test_attempt_is_graded_when_every_server_connected(tmp_path, monkeypatch):
     assert exit_code == 0
     assert [a["verdict"] for a in report["attempts"]] == ["pass"]
     assert attempt["mcp_server_status"] == {"files": "connected"}
+
+
+def test_a_server_the_run_turned_off_is_no_failure():
+    """Copilot CLI reports the ones it comes with, which every run disables."""
+    statuses = {"files": "connected", "github-mcp-server": "disabled"}
+    assert connection_check(statuses, ["files"]).hint == "1 connected at session start"
+    result = connection_check({"files": "disabled"}, ["files"])
+    assert result.status == "FAIL"
+    assert "files (disabled)" in result.hint

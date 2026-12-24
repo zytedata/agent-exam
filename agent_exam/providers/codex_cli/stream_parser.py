@@ -1,21 +1,23 @@
 from __future__ import annotations
 
-import io
 import json
 import posixpath
 import re
 import shlex
-import threading
-from collections import deque
 from dataclasses import dataclass, field
-from typing import IO
+from itertools import pairwise
+from typing import IO, TYPE_CHECKING, NamedTuple
 
 from ...mcp import join_canonical_tool_name, settles_tool_trigger
 from ...schemas import SkillInvocation
+from ..cli_run import HarnessState, iter_lines
 
-_SKILL_PATH_RE = re.compile(
-    r"(?:^|/)(?:\.agents/)?skills/(?P<name>[^/\s\"']+)/SKILL\.md$"
-)
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+# A glob or a variable in place of the name does not tell which skill it is.
+_SKILL_PATH_RE = re.compile(r"(?:^|/)skills/(?P<name>[^/\s\"'*?\[\]{}$]+)/SKILL\.md$")
 _READERS = {
     "cat",
     "sed",
@@ -29,51 +31,51 @@ _READERS = {
     "nl",
 }
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_KEYWORDS = {
+    *("if", "then", "elif", "else", "fi", "while", "until", "do", "done"),
+    *("!", "{", "}", "time", "command"),
+}
+_ASSIGNMENT_RE = re.compile(r"\w+=")
+_IN_PLACE_RE = re.compile(r"-[A-Za-z]*i|--in-place")
+_HEREDOC_RE = re.compile(
+    r"(?<!<)(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*).*?\n[ \t]*\3(?=\n|\Z)", re.DOTALL
+)
+_SHELL_TOKEN_RE = re.compile(
+    r"""
+      (?P<redirect> \d* (?: >> | >\| | [<>]& | <<<? -? | <> | [<>] ) | &>>? )
+    | (?P<end> [;&|()\n]+ )
+    | (?P<word> (?: [^\s;&|()<>'"\\] | \\. | '[^']*' | "(?:[^"\\]|\\.)*" )+ )
+    """,
+    re.VERBOSE | re.DOTALL,
+)
 
 
 @dataclass
-class StreamState:
-    """Mutable shared state filled by the Codex JSONL reader thread."""
+class StreamState(HarnessState):
+    """What the reader thread learns from Codex's event stream."""
 
     thread_id: str | None = None
-    stderr_tail: deque = field(default_factory=lambda: deque(maxlen=8192))
     events: list[dict] = field(default_factory=list)
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_output_tokens: int = 0
 
-    skill_detection_enabled: bool = False
     detected_skill: SkillInvocation | None = None
-    kill_signal: threading.Event = field(default_factory=threading.Event)
-    negative_trigger_mode: bool = False
-
-    # Tool-targeted trigger: the canonical name of the tool the run is cut
-    # on. `detected_tool` holds the spelling Codex's session transcript
-    # uses for it.
-    target_tool: str | None = None
+    # The tool a tool-target run was cut on, as the session transcript spells
+    # it.
     detected_tool: str | None = None
+    # When to look at the session transcript for a skill again.
+    next_session_poll: float = 0.0
 
 
 def drain_stream(
-    stdout: IO[bytes],
-    state: StreamState,
-    raw_out: IO[bytes] | None = None,
+    stdout: IO[bytes], state: StreamState, raw_path: Path | None = None
 ) -> None:
-    """Read Codex `exec --json` JSONL events from stdout."""
-    for raw_line in io.TextIOWrapper(stdout, encoding="utf-8", errors="replace"):
-        line = raw_line.rstrip("\n")
-        if raw_out is not None:
-            try:
-                raw_out.write((line + "\n").encode())
-            except ValueError:
-                # Parent gave up waiting on this thread and closed the
-                # raw-stream file (see provider._invoke_once); drop the
-                # rest of the raw transcript rather than crashing the
-                # thread.
-                raw_out = None
-        if line.strip():
-            _dispatch(line, state)
+    """Read the JSONL events of *stdout* into *state*, keeping a verbatim copy
+    at *raw_path*."""
+    for line in iter_lines(stdout, raw_path):
+        _dispatch(line, state)
 
 
 # codex declines to install its helper binaries when CODEX_HOME sits in a
@@ -81,17 +83,6 @@ def drain_stream(
 # carrying on regardless. Keeping it out of the tail leaves that for
 # whatever went wrong.
 _PATH_ALIAS_WARNING = "could not create PATH aliases"
-
-
-def drain_stderr(stderr: IO[bytes], state: StreamState) -> None:
-    # Reads raw chunks, not text lines, so a diagnostic written without a
-    # trailing newline still lands in stderr_tail as soon as it arrives,
-    # instead of waiting on a newline a hung child may never write.
-    while True:
-        chunk = stderr.read1(4096)
-        if not chunk:
-            break
-        state.stderr_tail.extend(chunk)
 
 
 def strip_path_alias_warning(text: str) -> str:
@@ -201,22 +192,21 @@ def _dispatch_skill_detection(item: dict, state: StreamState) -> None:
             state.kill_signal.set()
         return
 
-    detected = _skill_detection_from_item(item)
-    if detected:
-        skill, trigger_kind = detected
+    skills = skills_read(item)
+    if skills:
         state.detected_skill = SkillInvocation(
-            skill_name=skill,
-            trigger_kind=trigger_kind,
+            skill_name=skills[0],
+            trigger_kind="skill_md_read",
             triggered_by_tool_use_id=item.get("id"),
         )
         state.kill_signal.set()
         return
 
     # For negative triggers, non-skill tool work is enough evidence that
-    # routing went elsewhere. Plain text alone is not decisive. Reader
-    # commands are exempt: an agent legitimately inspects files (e.g. via
-    # `cat`) before deciding whether to invoke a skill, mirroring Claude
-    # Code's Read exemption for the same reason. Codex's dedicated tools
+    # routing went elsewhere. Plain text alone is not decisive. Commands
+    # that only read files are exempt: an agent legitimately inspects files
+    # before deciding whether to invoke a skill, mirroring Claude Code's
+    # Read exemption for the same reason. Codex's dedicated tools
     # (web_search etc.) are decisive too — e.g. an agent that starts
     # fetching a live URL has routed away from a file-analysis skill;
     # without this it would burn to the trigger timeout instead of being
@@ -225,7 +215,7 @@ def _dispatch_skill_detection(item: dict, state: StreamState) -> None:
         return
     item_type = item.get("type")
     if (
-        item_type == "command_execution" and not _item_is_file_read(item)
+        item_type == "command_execution" and not _only_reads_files(item)
     ) or item_type in ("web_search", "file_change", "mcp_tool_call"):
         state.kill_signal.set()
 
@@ -248,101 +238,115 @@ def _tool_name_from_item(item: dict) -> str | None:
     return None
 
 
-def _item_is_file_read(item: dict) -> bool:
-    command = item.get("command")
-    return isinstance(command, str) and _command_reads_file(
-        _effective_tokens(_tokenize_command(command))
+def skills_read(item: dict) -> list[str]:
+    """The skills whose :file:`SKILL.md` a command item reads, in order."""
+    names: list[str] = []
+    for command in _item_commands(item):
+        if not command.only_reads:
+            continue
+        for arg in command.args:
+            path = _resolve_path(arg, command.workdir)
+            match = None if arg.startswith("-") else _SKILL_PATH_RE.search(path)
+            if match and match["name"] not in names:
+                names.append(match["name"])
+    return names
+
+
+def _only_reads_files(item: dict) -> bool:
+    return all(
+        command.only_reads or (command.piped and not command.writes)
+        for command in _item_commands(item)
     )
 
 
-def _skill_detection_from_item(item: dict) -> tuple[str, str] | None:
-    item_type = item.get("type")
-    if item_type == "command_execution":
-        command = item.get("command")
-        if isinstance(command, str):
-            return _skill_detection_from_command(
-                command,
-                _string_or_none(item.get("workdir"))
-                or _string_or_none(item.get("cwd")),
-            )
-    return None
+class _ShellCommand(NamedTuple):
+    """One command of a shell script."""
 
+    program: str
+    args: list[str]
+    workdir: str
+    writes: bool
+    """Whether its output goes to a file."""
+    piped: bool
+    """Whether it works on the output of the command before it."""
 
-def _skill_detection_from_command(
-    command: str,
-    workdir: str | None = None,
-) -> tuple[str, str] | None:
-    tokens = _effective_tokens(_tokenize_command(command))
-    if not _command_reads_file(tokens):
-        return None
-    for token in tokens[1:]:
-        if token.startswith("-"):
-            continue
-        for path in _candidate_paths(token, workdir):
-            match = _SKILL_PATH_RE.search(path)
-            if match:
-                return match.group("name"), "skill_md_read"
-    return None
-
-
-def _tokenize_command(command: str) -> list[str]:
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return command.split()
-
-
-def _effective_tokens(tokens: list[str], depth: int = 0) -> list[str]:
-    """Unwrap `sh -c '<command>'`-style shell wrapping.
-
-    Codex runs every command through a login shell (e.g.
-    `/bin/zsh -lc 'cat SKILL.md'`), so argv[0] is always a shell rather
-    than the actual program being invoked. Recurses (bounded) in case the
-    inner command is itself shell-wrapped.
-    """
-    if depth >= 4 or not tokens:
-        return tokens
-    if _command_basename(tokens[0]).lower() not in _SHELLS:
-        return tokens
-    for index, token in enumerate(tokens[1:], start=1):
-        if not token.startswith("-"):
-            break
-        # Short-option cluster (e.g. -c, -lc) containing `c`, not a
-        # long-form flag like --rcfile that merely contains the letter.
-        is_short_cluster = not token.startswith("--")
-        if is_short_cluster and "c" in token[1:] and index + 1 < len(tokens):
-            return _effective_tokens(_tokenize_command(tokens[index + 1]), depth + 1)
-    return tokens
-
-
-def _command_reads_file(tokens: list[str]) -> bool:
-    program = tokens[0] if tokens else None
-    if not program:
-        return False
-    return _command_basename(program).lower() in _READERS
-
-
-def _candidate_paths(path: str, workdir: str | None) -> list[str]:
-    path = _normalize_command_path(path)
-    candidates = [path]
-    if workdir and not _is_absolute_path(path):
-        candidates.append(
-            posixpath.normpath(f"{_normalize_command_path(workdir).rstrip('/')}/{path}")
+    @property
+    def only_reads(self) -> bool:
+        """Whether it shows the agent files and does nothing else."""
+        in_place = self.program in ("sed", "awk") and any(
+            _IN_PLACE_RE.match(arg) for arg in self.args
         )
-    return candidates
+        return self.program in _READERS and not self.writes and not in_place
 
 
-def _normalize_command_path(path: str) -> str:
-    return posixpath.normpath(path.replace("\\", "/"))
+def _item_commands(item: dict) -> list[_ShellCommand]:
+    command = item.get("command")
+    if item.get("type") != "command_execution" or not isinstance(command, str):
+        return []
+    workdir = item.get("workdir") or item.get("cwd")
+    return list(_shell_commands(command, workdir if isinstance(workdir, str) else ""))
 
 
-def _is_absolute_path(path: str) -> bool:
-    return path.startswith("/") or re.match(r"^[A-Za-z]:/", path) is not None
+def _shell_commands(script: str, workdir: str) -> Iterator[_ShellCommand]:
+    """The commands a shell *script* started in *workdir* runs, in order.
+
+    A shell run on a script of its own (``bash -lc '…'``, which is how Codex
+    starts every command) stands for the commands in that script, and a ``cd``
+    for the *workdir* of those that follow.
+    """
+    for words, writes, piped in _split_script(script):
+        while words and (words[0] in _SHELL_KEYWORDS or _ASSIGNMENT_RE.match(words[0])):
+            del words[0]
+        if not words:
+            continue
+        program = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        inner = _inner_script(words) if program in _SHELLS else None
+        if inner is not None:
+            yield from _shell_commands(inner, workdir)
+        elif program == "cd":
+            workdir = _resolve_path(words[-1], workdir)
+        else:
+            yield _ShellCommand(program, words[1:], workdir, writes, piped)
 
 
-def _command_basename(command: str) -> str:
-    return command.replace("\\", "/").rsplit("/", 1)[-1]
+def _split_script(script: str) -> Iterator[tuple[list[str], bool, bool]]:
+    """The words of each command in *script*, with whether it is redirected to
+    a file and whether it is piped into. Text that is input to a command (a
+    heredoc) is left out."""
+    words: list[str] = []
+    writes = piped = False
+    redirect = ""
+    for token in _SHELL_TOKEN_RE.finditer(_HEREDOC_RE.sub(r"\1", script) + "\n"):
+        if token["end"]:
+            if words:
+                yield words, writes, piped
+                piped = token["end"].strip() == "|"
+            words, writes, redirect = [], False, ""
+        elif token["redirect"]:
+            redirect = token["redirect"]
+        else:
+            word = "".join(shlex.split(token["word"]))
+            # `cat < file` reads the file just as `cat file` does.
+            if redirect in ("", "<"):
+                words.append(word)
+            elif ">" in redirect and redirect[-1] != "&" and word != "/dev/null":
+                writes = True
+            redirect = ""
 
 
-def _string_or_none(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
+def _inner_script(words: list[str]) -> str | None:
+    """The script a shell is given on its command line, if it is."""
+    for flag, value in pairwise(words[1:]):
+        if not flag.startswith("-"):
+            return None
+        # A cluster of short options such as `-lc`, not a long one that has
+        # the letter in it, such as `--rcfile`.
+        if "c" in flag and not flag.startswith("--"):
+            return value
+    return None
+
+
+def _resolve_path(path: str, workdir: str) -> str:
+    return posixpath.normpath(
+        posixpath.join(workdir.replace("\\", "/"), path.replace("\\", "/"))
+    )

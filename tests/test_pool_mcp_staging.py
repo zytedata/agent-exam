@@ -19,6 +19,7 @@ from agent_exam.pool import (
     PoolPlan,
     _init_worker,
     _mcp_options,
+    _shared_state,
     _warn_short_lived_tokens,
     forget_mcp_staging,
     run_plan,
@@ -105,7 +106,13 @@ def test_a_parallel_run_stages_once_for_every_worker(tmp_path, monkeypatch):
         "agent_exam.pool.ProcessPoolExecutor", _CountingPool, raising=True
     )
     tasks = [
-        SimpleNamespace(name=name, suite="s", concurrency_group=None, mcp_servers=["a"])
+        SimpleNamespace(
+            name=name,
+            suite="s",
+            kind="execute",
+            concurrency_group=None,
+            mcp_servers=["a"],
+        )
         for name in ("one", "two", "three")
     ]
     plan = PoolPlan(tasks=tasks, attempts_per_task=4, n_parallel=3)
@@ -125,7 +132,7 @@ def test_a_parallel_run_stages_once_for_every_worker(tmp_path, monkeypatch):
 
     # And a worker, starting out with the empty memo of a fresh process,
     # re-stages nothing once the initializer hands it the parent's.
-    memo = _CountingPool.initargs[1]
+    memo = _CountingPool.initargs[2]
     forget_mcp_staging(tmp_path)
     _init_worker({}, memo)
     _mcp_options(provider, tmp_path, _cfg("a"), ["a"])
@@ -145,7 +152,7 @@ def _timed_plan(*timeouts):
 def _held_token(monkeypatch, lifetime):
     monkeypatch.setattr(
         "agent_exam.mcp._TOKENS",
-        {"zyte": {"token": "t", "lifetime": lifetime, "renew_at": None}},
+        {"zyte": {"token": "t", "lifetime": lifetime, "expires_at": None}},
     )
 
 
@@ -185,3 +192,25 @@ def test_a_server_this_run_leaves_out_says_nothing(monkeypatch, capsys):
     )
 
     assert capsys.readouterr().err == ""
+
+
+def test_the_workers_share_the_groups_and_the_tokens(monkeypatch):
+    """Tokens the parent minted on the way included."""
+    _held_token(monkeypatch, 180)
+    task = SimpleNamespace(concurrency_group="api")
+    plan = PoolPlan(tasks=[task], attempts_per_task=1, n_parallel=2)
+    cfg = SimpleNamespace(concurrency_groups={"api": 1, "unused": 1})
+
+    with _shared_state(cfg, plan, tokens=True) as shared:
+        assert list(shared["semaphores"]) == ["api"]
+        semaphore = shared["semaphores"]["api"]
+        assert semaphore.acquire()
+        assert not semaphore.acquire(blocking=False)
+        assert dict(shared["tokens"]) == {
+            "zyte": {"token": "t", "lifetime": 180, "expires_at": None}
+        }
+        with shared["token_lock"]:
+            pass
+
+    with _shared_state(cfg, plan, tokens=False) as shared:
+        assert list(shared) == ["semaphores"]

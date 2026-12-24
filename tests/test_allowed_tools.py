@@ -126,7 +126,7 @@ def test_provider_emits_allowed_tools_flag():
         patch("subprocess.Popen", side_effect=fake_popen),
         pytest.raises(_FakePopenError),
     ):
-        provider._invoke_once(
+        provider.invoke(
             prompt="x",
             model="",
             cwd=Path("/tmp"),
@@ -181,7 +181,7 @@ def _capture_cmd(provider_options):
         patch("subprocess.Popen", side_effect=fake_popen),
         pytest.raises(_FakePopenError),
     ):
-        ClaudeCodeProvider()._invoke_once(
+        ClaudeCodeProvider().invoke(
             prompt="x",
             model="",
             cwd=Path("/tmp"),
@@ -236,7 +236,7 @@ def test_provider_omits_flag_when_empty():
         patch("subprocess.Popen", side_effect=fake_popen),
         pytest.raises(_FakePopenError),
     ):
-        ClaudeCodeProvider()._invoke_once(
+        ClaudeCodeProvider().invoke(
             prompt="x",
             model="",
             cwd=Path("/tmp"),

@@ -283,16 +283,15 @@ def validate_suite(
     single-task run isn't failed by an unrelated sibling task being
     malformed.
     """
-    results: list[CheckResult] = []
-
     # suite.yml is optional, but a malformed one (or a typo'd key) should
-    # surface here rather than only when the runner loads it.
+    # surface here rather than only when the runner loads it. The tasks cannot
+    # be loaded without it.
     try:
         load_suite_config(cfg.evals_dir, suite)
     except UsageError as exc:
-        results.append(
-            CheckResult(name=f"{suite}: suite.yml", status="FAIL", hint=str(exc))
-        )
+        return [CheckResult(name=f"{suite}: suite.yml", status="FAIL", hint=str(exc))]
+
+    results: list[CheckResult] = []
 
     try:
         tasks = load_suite(cfg.evals_dir, suite, task_filter=task_filter)

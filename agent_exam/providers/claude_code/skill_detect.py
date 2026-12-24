@@ -16,7 +16,8 @@ from __future__ import annotations
 import re
 
 _SKILL_TOOL_RE = re.compile(r'"(?:skill|name)"\s*:\s*"([^"]+)"')
-_SKILL_MD_RE = re.compile(r'skills/([^/"]+)/SKILL\.md')
+# The separator is a backslash on Windows, doubled in JSON.
+_SKILL_MD_RE = re.compile(r'skills[/\\]+([^/\\"]+)[/\\]+SKILL\.md')
 
 
 def detect_from_partial(tool_name: str, accumulated: str) -> str | None:

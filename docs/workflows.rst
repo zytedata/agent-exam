@@ -151,7 +151,7 @@ skill.
     afresh.
 
 Each rescore writes a new report alongside the original; the initial verdicts
-stay intact.
+stay intact, and those of tasks you did not rescore stay current.
 
 Acting on metric changes
 ========================
@@ -168,14 +168,15 @@ parallel subagents no longer firing, task duration tripling — but smaller
 deltas can be variance. Use ``-k 3`` to tell them apart:
 
 - ``agent-exam <suite> -k 3`` — three attempts per case.
-- ``agent-exam history <suite>::<task>`` — medians and ranges across recent
-  runs, with delta highlights.
-- The verdict summary reports both **pass@k** (at least one attempt passed) and
-  **pass^k** (all of them did). A drop in pass^k while pass@k stays high means
-  a reliability problem that single runs would hide.
+- ``agent-exam history <suite>::<task>`` — each recent run's medians and ranges
+  over its attempts, with delta highlights.
+- Its ``ATTEMPTS`` column tells both **pass@k** (at least one attempt passed)
+  and **pass^k** (all of them did). A task that goes from ``3/3`` to ``1/3``
+  still has its pass@k but lost pass^k, a reliability problem that single runs
+  would hide.
 
-``show`` and ``diff`` flag deltas above hard thresholds (±15% cost, ±20% peak
-context, ±25% wall) as warnings even when assertions pass.
+``show``, ``history`` and ``diff`` point out deltas above hard thresholds (±15%
+cost, ±20% peak context, ±25% wall) even when assertions pass.
 
 **Cost numbers reflect warm-cache behavior.** The k attempts of a task run
 close in time, so all but the first hit a warm prompt cache — which does not
@@ -286,7 +287,8 @@ skills stay staged, but none of the declared :ref:`MCP servers <mcp-servers>`
 is attached, so whatever the servers were doing for the suite shows up as the
 difference. Skill trigger tasks still run — routing does not need the tools it
 routes to — while trigger tasks with a ``tool`` target are skipped, there being
-no MCP call left to make. The run exits 0 like the other reality checks.
+no MCP call left to make. Like for the other reality checks, failed assertions
+do not make the run exit with an error.
 
 Caveats for fast loops
 ======================

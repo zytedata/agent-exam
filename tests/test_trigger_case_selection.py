@@ -89,3 +89,30 @@ def test_out_of_range_case_errors(tmp_path):
     evals = _suite(tmp_path)
     with pytest.raises(UsageError, match=r"has 3 case\(s\)"):
         load_suite(evals, "s", task_filter="trigger-9")
+
+
+def _add_task(evals: Path, name: str) -> None:
+    (evals / "suites" / "s" / "tasks" / f"{name}.yaml").write_text("prompt: x\n")
+
+
+@pytest.mark.parametrize("task_filter", [None, "trigger-1"])
+def test_a_task_named_like_a_case_is_an_error(tmp_path, task_filter):
+    """Their results would overwrite each other."""
+    evals = _suite(tmp_path)
+    _add_task(evals, "trigger-1")
+    with pytest.raises(
+        UsageError, match=r"trigger-1\.yaml and trigger\.yaml both make .*'trigger-1'"
+    ):
+        load_suite(evals, "s", task_filter=task_filter)
+
+
+def test_a_task_with_a_number_is_not_taken_for_a_case(tmp_path):
+    evals = _suite(tmp_path)
+    _add_task(evals, "trigger-7")
+    [task] = load_suite(evals, "s", task_filter="trigger-7")
+    assert task.kind == "execute"
+
+
+def test_an_unknown_task_errors(tmp_path):
+    with pytest.raises(UsageError, match=r"no task 'nope'.*Available: trigger"):
+        load_suite(_suite(tmp_path), "s", task_filter="nope")
