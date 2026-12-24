@@ -202,7 +202,7 @@ class CodexCliProvider(Provider):
                     "codex_cli.allowed_tools only supports 'command_execution' "
                     f"(got {unsupported!r})"
                 )
-        # Trials always name their sandbox (see `task_options`). What does not
+        # Attempts always name their sandbox (see `task_options`). What does not
         # is a judge or a probe, which has nothing to write or to look up.
         sandbox = provider_options.get("sandbox")
         restricted_tools = allowed is not None or sandbox is None
@@ -421,7 +421,7 @@ def _stage_codex_home(
     *rules*, plus what signs codex in from the home it has under *env*.
 
     A home of its own is also what leaves nothing of the developer's codex
-    config, rules included, in reach of the trial, the job
+    config, rules included, in reach of the attempt, the job
     ``--ignore-user-config`` and ``--ignore-rules`` do for every other run.
     """
     home = run_tmp_root / f"codex-home-{uuid.uuid4().hex[:12]}"

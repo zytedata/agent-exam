@@ -165,6 +165,9 @@ Grading and reports
 
 -   ``show`` exits with status 2 if the run does not have the given suite.
 
+-   Messages use the same words as the documentation: "harness" instead of
+    "provider", as in the header of a run, and "attempt" instead of "trial".
+
 Claude Code
 -----------
 

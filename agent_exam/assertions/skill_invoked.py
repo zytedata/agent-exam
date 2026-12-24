@@ -41,14 +41,14 @@ def check(
         if invoked is None:
             return AssertionResult(
                 pass_=True,
-                reason=f"skill {expected!r} not invoked (excluded from bundle)",
+                reason=f"skill {expected!r} not invoked (excluded from this run)",
                 details={"skill": expected, "excluded": True},
             )
         return AssertionResult(
             pass_=False,
             reason=(
                 f"skill {expected!r} was invoked despite being excluded "
-                f"from the bundle (trigger_kind={invoked.trigger_kind})"
+                f"from this run (trigger_kind={invoked.trigger_kind})"
             ),
             details={
                 "skill": expected,

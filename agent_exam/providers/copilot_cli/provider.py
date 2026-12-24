@@ -184,7 +184,7 @@ class CopilotCliProvider(Provider):
         return results
 
     def pre_run_warnings(self, cfg=None) -> list[CheckResult]:
-        """Warn before any trial if personal skills or MCP servers could leak."""
+        """Warn before any attempt if personal skills or MCP servers could leak."""
         from ..skill_staging import check_global_skills_against_staged
         from .doctor_probes import check_personal_mcp_servers
 

@@ -227,7 +227,7 @@ def mcp_login_cmd(server: str) -> None:
 @cli.command(
     "doctor",
     help=(
-        "Preflight checks: project + config + provider + a real round-trip "
+        "Preflight checks: project + config + harness + a real round-trip "
         "to verify auth and the full pipeline end-to-end.\n\n"
         "Pass --no-llm to skip the round-trip probe (no token cost)."
     ),
@@ -242,7 +242,7 @@ def mcp_login_cmd(server: str) -> None:
 @click.option(
     "--provider",
     default=None,
-    help="Provider to check (default: config default_harness).",
+    help="Harness to check (default: config default_harness).",
 )
 def doctor_cmd(no_llm: bool, provider: str | None) -> None:
     sys.exit(doctor_cmd_impl.run(no_llm=no_llm, provider=provider))

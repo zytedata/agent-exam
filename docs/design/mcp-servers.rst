@@ -27,8 +27,15 @@ answer. That is what evals are for.
 Setting up the server
 =====================
 
-Declare the server in :file:`evals/config.yaml`. This one runs from the checkout
-the evals are in:
+Declare the server in :file:`evals/config.yaml`, either with the command that
+starts it or with its URL. The tasks are the same for both.
+
+Nobody is there to approve tool calls. On Claude Code, set ``permission_mode``,
+or ``allowed_tools`` in the task: a list of native tools is enough, as it covers
+the tools of every attached server too. With neither, the calls are denied.
+
+A server in your checkout
+-------------------------
 
 .. code-block:: yaml
 
@@ -47,19 +54,50 @@ the evals are in:
 - Attempts run in a temporary directory, so relative paths do not lead to your
   checkout. ``${PROJECT_ROOT}`` does.
 
-- Every attempt starts a stdio server of its own, so a run always has your
-  latest edits. If it has to be compiled first, a ``pre_run_hook`` can do that;
-  see :doc:`../reference/config-yaml`. A remote server has to be deployed first.
+- Every attempt starts a server of its own, so a run always has your latest
+  edits. If it has to be compiled first, a ``pre_run_hook`` can do that; see
+  :doc:`../reference/config-yaml`.
 
-- Nobody is there to approve tool calls. On Claude Code, set
-  ``permission_mode``, or ``allowed_tools`` in the task: a list of native tools
-  is enough, as it covers the tools of every attached server too. With neither,
-  the calls are denied.
+A remote server
+---------------
 
-A remote server takes a ``url``, with ``headers`` or ``oauth`` for its
-credentials; see :ref:`mcp-servers`. To evaluate another deployment of it, such
-as a local or a staging one, override the ``url`` in
-:file:`evals/config.local.yaml`.
+.. code-block:: yaml
+
+    # evals/config.yaml
+    providers:
+      claude_code:
+        permission_mode: auto
+
+    mcp_servers:
+      tickets:
+        url: https://tickets.example.com/mcp
+        headers:
+          Authorization: "Bearer ${TICKETS_TOKEN}"
+
+- ``${TICKETS_TOKEN}`` is read from the environment, which keeps the token out of
+  the repo. A run stops at its start if the variable is not set.
+
+- If the server has a browser login, write ``oauth: {}`` instead of ``headers``,
+  and run ``agent-exam mcp login tickets`` once. Runs refresh that login on their
+  own. :ref:`mcp-servers` covers the other kinds of credentials.
+
+- A run evaluates what is deployed, not your latest edits. To try those,
+  start the server locally and override the ``url`` in
+  :file:`evals/config.local.yaml`, which is not committed. The rest of the entry
+  stays as it is:
+
+  .. code-block:: yaml
+
+      # evals/config.local.yaml
+      mcp_servers:
+        tickets:
+          url: http://localhost:8000/mcp
+
+- All attempts share the server, and maybe so do other people. Use an account
+  that is there for the evals.
+
+Checking the setup
+------------------
 
 ``agent-exam doctor`` checks the commands, the variables and the logins the
 servers need, and that the tools your trigger tasks target exist.
@@ -105,7 +143,7 @@ Trigger tasks check which tool the agent calls first:
       # No tool at all
       - how should I word a bug report so that it gets picked up?
 
-Not every tool needs a file. Write one where the agent has a real choice:
+Not every tool needs a trigger task. Write one where the agent has a real choice:
 
 - **Tools of the same server that overlap**, such as a search and a listing.
   Each one's positive cases make good negative cases for the other.

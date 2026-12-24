@@ -2,7 +2,10 @@
 
 `agent-exam` is an eval framework for agent skills and MCP servers. See
 `README.md` for the user-facing overview. The two matter equally: docs, examples
-and error messages should not assume that what is evaluated is a skill.
+and error messages should not assume that what is evaluated is a skill. They
+stick to the vocabulary of `docs/concepts.rst`: a trigger *task* has *cases*, and
+an *attempt*, a *harness* and a *transcript* have no other name outside literal
+keys.
 
 ## Layout
 
@@ -14,7 +17,7 @@ and error messages should not assume that what is evaluated is a skill.
 ## Architecture
 
 A plain Python CLI — it does **not** use the Agent SDK. Per task it spawns the
-host agent as a **subprocess** (for Claude Code:
+harness as a **subprocess** (for Claude Code:
 `claude -p <prompt> --output-format stream-json`), parses the streamed events,
 locates the session transcript, and runs the task's assertions against it.
 

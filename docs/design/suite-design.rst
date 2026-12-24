@@ -47,7 +47,7 @@ intended use cases:
 
 Grow as new real failures accumulate. Ten or more tasks per skill or server
 should be the *consequence* of that, not a target — enumerating cases
-pre-emptively builds eval debt. Plus one trigger file per user-facing skill, and
+pre-emptively builds eval debt. Plus one trigger task per user-facing skill, and
 one per MCP tool that agents could confuse with another, with three to five
 positive and three to five negative cases; see :doc:`triggers`.
 
@@ -105,9 +105,9 @@ Baseline without the skill or the server
 A useful side effect of writing realistic, user-style prompts: the same suite
 doubles as a way to see what the agent does *without* what you evaluate.
 
-- ``agent-exam <suite> --without-skill`` runs everything with the suite's
-  configured skills removed from the bundle.
-- ``--no-skills`` removes the whole library.
+- ``agent-exam <suite> --without-skill`` runs everything without staging the
+  skills the suite evaluates.
+- ``--no-skills`` stages none at all.
 - ``--no-mcp`` keeps the skills and attaches no MCP server.
 
 It does not need to pass — that is not the point. The point is to understand

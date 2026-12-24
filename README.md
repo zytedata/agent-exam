@@ -74,8 +74,20 @@ mcp_servers:
 ```
 
 Agents run in a temporary directory, so `${PROJECT_ROOT}` is how to refer to
-your checkout. A remote server has a `url` instead of a `command`, with support
-for headers and OAuth.
+your checkout. A remote server has a `url` instead:
+
+```yaml
+mcp_servers:
+  tickets:
+    url: https://tickets.example.com/mcp
+    headers:
+      Authorization: "Bearer ${TICKETS_TOKEN}"  # from the environment
+```
+
+If it has a browser login, replace `headers` with `oauth: {}` and run
+`agent-exam mcp login tickets` once.
+
+The tasks are the same for both:
 
 ```yaml
 # evals/suites/tickets/tasks/find-open.yaml
@@ -133,7 +145,7 @@ pre_run_hook = "evals.hooks:pre_run_hook"
 - **Multi-harness by design.** Assertions and the normalized transcript are
   harness-neutral, so adding another agent CLI is a small adapter rather than a
   core rewrite.
-- **Trigger evals are first-class.** Test whether the right skill fires, or the
+- **Trigger tasks are first-class.** Test whether the right skill fires, or the
   right MCP tool is called, for a given prompt, separately from whether the
   agent then does the right thing.
 - **MCP tool calls graded by name and arguments**, spelled the same way on every

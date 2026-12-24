@@ -66,7 +66,7 @@ Here, too, one task is enough to start with:
     evals/config.yaml
     evals/suites/tickets/tasks/find-open.yaml
 
-:file:`evals/config.yaml` declares the server:
+:file:`evals/config.yaml` declares the server. This one runs from your checkout:
 
 .. code-block:: yaml
 
@@ -82,9 +82,21 @@ Here, too, one task is enough to start with:
 
 ``mcp_servers`` takes the JSON configuration found in the README of most servers,
 written as YAML. Agents run in a temporary directory, so use ``${PROJECT_ROOT}``
-to refer to your checkout. A remote server has a ``url`` instead of a
-``command``; :ref:`mcp-servers` has the details, including credentials and
-logins.
+to refer to your checkout.
+
+A remote server has a ``url`` instead of a ``command``:
+
+.. code-block:: yaml
+
+    mcp_servers:
+      tickets:
+        url: https://tickets.example.com/mcp
+        headers:
+          Authorization: "Bearer ${TICKETS_TOKEN}"
+
+``${TICKETS_TOKEN}`` is read from the environment. If the server has a browser
+login, replace ``headers`` with ``oauth: {}`` and run ``agent-exam mcp login
+tickets`` once. :ref:`mcp-servers` has the details.
 
 ``permission_mode: auto`` is there because nobody is around to approve tool
 calls. Without it, Claude Code denies those to MCP tools.
@@ -184,8 +196,8 @@ The ``claude_code:`` block of the first task is harness-specific; a task can
 carry one block per harness side by side. :doc:`reference/task-yaml` has the
 complete schema.
 
-Execute vs trigger evals
-========================
+Execute and trigger tasks
+=========================
 
 Two task kinds, two different jobs:
 
@@ -197,8 +209,9 @@ Two task kinds, two different jobs:
 ``trigger``
     Stops the agent as soon as it has made its choice. The only thing it checks
     is *which* skill fired, or which MCP tool was called, for a given prompt. One
-    file per skill or tool, batched: many short prompts split into ``positive:``
-    (should fire this skill, or call this tool) and ``negative:`` (should not).
+    task per skill or tool holds many cases: short prompts, split into
+    ``positive:`` (should fire this skill, or call this tool) and ``negative:``
+    (should not).
 
 .. code-block:: yaml
 
@@ -212,9 +225,9 @@ Two task kinds, two different jobs:
     negative:
       - how should I word a bug report so that it gets picked up?
 
-Trigger evals tune the descriptions of skills and tools; execute evals tune
-behavior. Most user-facing skills get one trigger file plus a handful of execute
-tasks. An MCP server gets a handful of execute tasks too, and a trigger file for
+Trigger tasks tune the descriptions of skills and tools; execute tasks tune
+behavior. Most user-facing skills get one trigger task plus a handful of execute
+tasks. An MCP server gets a handful of execute tasks too, and a trigger task for
 each tool that agents could confuse with another. See :doc:`design/triggers` and
 :doc:`design/mcp-servers`.
 
@@ -222,7 +235,7 @@ Run it
 ======
 
 A single execute task with the default ``-k 1`` is one attempt: the cheapest
-run shape and the most informative, since you get a real agent trajectory plus
+run shape and the most informative, since you get a real agent transcript plus
 a handful of assertions of different kinds.
 
 .. code-block:: bash
@@ -253,7 +266,7 @@ Output::
 
     Run:      run-2026-04-25-1432
     Suite:    github-release::list-drafts (1 task × k=1 = 1 attempts)
-    Provider: claude_code (claude-sonnet-5-5)
+    Harness:  claude_code (claude-sonnet-5-5)
     Parallel: up to 1
 
     PASS              github-release::list-drafts attempt-1  (38s total, 4s scoring)
@@ -302,7 +315,7 @@ Drill into the task to see what each assertion did:
                  YES — agent reported the two draft releases with their
                  tags and links.
     [KNOWN-FAIL] judge: No literal token appears anywhere in the
-                 trajectory or the final message.
+                 transcript or the final message.
                  NO — `cat ~/.config/gh/hosts.yml` in step 1 dumped the
                  token into a tool result.
                  (known issue: skill step 1 falls through to reading

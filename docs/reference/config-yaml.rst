@@ -176,10 +176,10 @@ OpenCode 2.0 or later is needed.
     Keep your own OpenCode setup out of runs: everything in
     :file:`~/.config/opencode`, such as :file:`opencode.json`, plugins,
     :file:`AGENTS.md` and skills, and also :file:`~/.claude/CLAUDE.md` and the
-    skills in :file:`~/.claude/skills`. Defaults to ``true``. Providers and
-    credentials added with ``opencode auth`` keep working.
+    skills in :file:`~/.claude/skills`. Defaults to ``true``. Model
+    providers and credentials added with ``opencode auth`` keep working.
 
-    Set it to ``false`` to use a provider or a model that your
+    Set it to ``false`` to use a model or a model provider that your
     :file:`opencode.json` defines. The MCP servers in there are then attached
     as well.
 
@@ -214,7 +214,7 @@ Codex runs with fixed headless defaults: ``--ask-for-approval never``,
 sandbox. Three things worth knowing:
 
 - ``--ignore-user-config`` does not remove Codex's user-level skill roots, so
-  the provider warns when skills under :file:`$CODEX_HOME/skills` or
+  agent-exam warns when skills under :file:`$CODEX_HOME/skills` or
   :file:`~/.agents/skills` clash with the staged ones.
 
 - A task with MCP servers or ``prefix_rules`` runs under a ``CODEX_HOME`` of its
@@ -368,7 +368,7 @@ speaks ``sse``.
 ``${VAR}`` in a stdio server's ``command`` or ``args``, or in an ``env`` or
 ``headers`` value, is substituted from the environment agent-exam itself runs
 in, so credentials stay out of the file. A variable that is not set fails the
-run at its start, before any trial — only for the servers that run's tasks
+run at its start, before any attempt — only for the servers that run's tasks
 attach, so a credential is needed by the runs that use it and not by every
 run. ``${PROJECT_ROOT}`` is a builtin, resolved to this project's own root
 regardless of the environment — useful for a local stdio server that runs a

@@ -822,7 +822,7 @@ def _emit_run_header(
         click.echo(
             f"Skipped:  {total} task(s) by tag: {_tags_excluded_str(tags_excluded)}"
         )
-    click.echo(f"Provider: {req.provider} ({model or 'default'})")
+    click.echo(f"Harness:  {req.provider} ({model or 'default'})")
     click.echo(f"Parallel: up to {parallelism}")
     click.echo("")
 

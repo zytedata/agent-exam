@@ -43,7 +43,7 @@ changing the harness for your own runs:
     # evals/config.local.yaml
     default_harness: opencode
 
-or overriding a single key inside a provider block, or in the entry of an MCP
+or overriding a single key in the settings of a harness, or in the entry of an MCP
 server, without repeating the whole block:
 
 .. code-block:: yaml
@@ -85,8 +85,8 @@ A suite that evaluates an MCP server only needs one for its tags:
       - expensive
 
 ``evaluated_skills``
-    The skills this suite evaluates. ``--without-skill`` excludes them from the
-    bundle handed to the harness. Defaults to the suite name alone.
+    The skills this suite evaluates. ``--without-skill`` does not stage them.
+    Defaults to the suite name alone.
 
 ``tags``
     Tags every task in the suite wears, on top of its own. Each must be

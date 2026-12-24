@@ -1,4 +1,4 @@
-"""Sharing the developer's logins with a home directory staged for a trial."""
+"""Sharing the developer's logins with a home directory staged for an attempt."""
 
 from __future__ import annotations
 

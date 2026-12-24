@@ -42,17 +42,18 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
 
 ``--model <id>``
     Model id, or an alias declared in ``model_aliases``. Defaults to the
-    provider's ``default_model``.
+    harness's ``default_model``.
 
 ``-k <int>``
-    Attempts per task, at least 1, which is the default.
+    Attempts per task, or per case of a trigger task. At least 1, which is the
+    default.
 
 ``-n <int>``
     Parallelism cap. Defaults to 10; use ``-n 1`` for a fully serial run.
 
 ``--without-skill``
-    Reality-check mode: run the suite with the suite's evaluated skills removed
-    from the bundle. Defaults to ``-k 1``, skips trigger tasks, and exits 0
+    Reality-check mode: run the suite without staging the skills it evaluates.
+    Defaults to ``-k 1``, skips trigger tasks, and exits 0
     whatever the assertions say. The skills to exclude come from
     ``evaluated_skills`` in :file:`suite.yml`, or the suite name when that file
     is absent. Refused when ``skills_dirs`` has none of them, since the run

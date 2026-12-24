@@ -97,7 +97,8 @@ change buys little extra signal.
     a task, read the report.
 
 :doc:`concepts`
-    Suite, task, assertion, fixture, run, attempt, harness, transcript.
+    Suite, task, case, assertion, fixture, run, attempt, harness, transcript,
+    verdict.
 
 :doc:`workflows`
     Adding evals, triaging failures, rescoring, acting on metric drift.

@@ -282,7 +282,7 @@ does then. Use it for:
 There are three of them, and they are mutually exclusive:
 
 ``--without-skill``
-    Removes the suite's configured skills from the bundle. They come from
+    Does not stage the skills the suite evaluates. They come from
     ``evaluated_skills`` in :file:`suite.yml`, or the suite name when that file
     is absent.
 

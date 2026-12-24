@@ -1,9 +1,9 @@
 =============
-Trigger evals
+Trigger tasks
 =============
 
-A *trigger eval* tests what the agent reaches for given a natural-language
-prompt, separately from whether it then does the job. The target is one of:
+A *trigger task* tests what the agent reaches for given a natural-language
+prompt, separately from whether it then does the job. Its target is one of:
 
 - a **skill**: does the right one fire? What is under test is the skill's
   description.
@@ -14,18 +14,18 @@ The runner stops the agent as soon as the decision is made. For a skill, that is
 one short turn without skill execution. For a tool it takes a bit longer, see
 :ref:`tool-triggers`.
 
-Per case that is cheap, but a trigger file is many cases times many attempts,
+Per prompt that is cheap, but a trigger task is many prompts times many attempts,
 and sweeps add up. The :ref:`batched, cache-friendly dispatch
 <trigger-dispatch>` keeps the aggregate manageable; do not assume "trigger"
 means "free".
 
-Trigger evals use a **batched format**: one file per skill or tool, containing
-many short prompts, some marked should-trigger and some should-not. That is more
-compact than one file per case, since trigger cases share most of their context
-— just a prompt and the expectation.
+Trigger tasks use a **batched format**: one task per skill or tool, containing
+many short prompts, some marked should-trigger and some should-not. Each prompt
+is a *case*. That is more compact than one task per case, since the cases share
+most of their context — just a prompt and the expectation.
 
-What needs trigger evals
-========================
+What needs a trigger task
+=========================
 
 The general question is who is expected to make the choice. If a user's prompt
 is what should lead to the skill or the tool, you want positive and negative
@@ -34,15 +34,15 @@ coverage.
 Not every skill is meant to be triggered by a user prompt. Some are
 **implementation details** invoked by other skills. For those:
 
-- **Skip positive trigger evals entirely** — no realistic user prompt should
-  make them fire on their own.
-- **Add negative-only trigger evals** if there is a risk of accidental
-  triggering: prompts that look adjacent to the skill's domain should not fire
-  it.
-- Or skip trigger evals altogether if the skill is unambiguous and unlikely to
+- **Skip positive cases entirely** — no realistic user prompt should make them
+  fire on their own.
+- **Write a trigger task with negative cases only** if there is a risk of
+  accidental triggering: prompts that look adjacent to the skill's domain should
+  not fire it.
+- Or skip the trigger task altogether if the skill is unambiguous and unlikely to
   be confused with anything user-facing.
 
-Not every MCP tool needs them either. A positive case is graded on the *first*
+Not every MCP tool needs one either. A positive case is graded on the *first*
 MCP call, so it only suits tools that a request leads to directly. For one that
 is called with the results of another, such as an ``update_ticket`` that needs an
 id from ``search_tickets``, use ``mcp_tool_called`` in an execute task. Of the
@@ -102,13 +102,13 @@ If several servers have a tool of that name, tell which one is meant with
 ``mcp_tool: {server: tickets, tool: search_tickets}``.
 
 Each list entry is a plain string prompt. Per-case structural overrides such as
-a fixture or a timeout are not supported; split into separate files if you need
+a fixture or a timeout are not supported; split into separate tasks if you need
 different setup.
 
-A file-level ``setup.fixture:`` is allowed and applies to every case. It is
+A top-level ``setup.fixture:`` is allowed and applies to every case. It is
 useful when a skill's description tells the agent to read a file before
-deciding to fire — reads are exempt from the routing early-kill. Fixtured
-triggers forfeit the :ref:`shared-cwd cache win <trigger-dispatch>`.
+deciding to fire — reads are exempt from the routing early-kill. Trigger tasks
+with a fixture forfeit the :ref:`shared-cwd cache win <trigger-dispatch>`.
 
 .. code-block:: yaml
 
@@ -123,12 +123,12 @@ triggers forfeit the :ref:`shared-cwd cache win <trigger-dispatch>`.
 Harness blocks work the same as on execute tasks; see
 :ref:`harness-specific-blocks`.
 
-Run trigger evals with ``-k 3`` or higher when checking for routing flakiness —
+Run trigger tasks with ``-k 3`` or higher when checking for routing flakiness —
 the default ``k=1`` gives one shot per prompt and can miss that a skill fires,
 or a tool is called, only nine times out of ten. During rapid iteration ``k=1``
 is fine as a smoke test.
 
-**Coverage target** for skills and tools that get a trigger file: three to five
+**Coverage target** for skills and tools that get a trigger task: three to five
 positive and three to five negative cases is a reasonable starting point. Grow
 when triggering bugs actually appear, not pre-emptively. skill-creator's anchor
 of eight to ten of each is reasonable once you are already hitting triggering
@@ -182,7 +182,7 @@ descriptions that do not. Counter-measures, in order of preference:
 
 - **Source from real transcripts** — your own sessions, user reports, support
   tickets. Highest signal, and not biased towards the eval author.
-- **Have a second author review** the trigger file and add cases. Fresh
+- **Have a second author review** the trigger task and add cases. Fresh
   phrasings catch what the original normalized away.
 - **Use LLM-generated variants** of seed prompts as a starting point. They have
   biases of their own, so treat the output as a candidate list.
@@ -195,7 +195,7 @@ thin sample of how users actually phrase requests.
 How the framework runs them
 ===========================
 
-Trigger evals get three optimizations on top of the normal attempt loop. They
+Trigger tasks get three optimizations on top of the normal attempt loop. They
 are transparent — nothing to configure — but knowing they exist explains some
 otherwise surprising behavior.
 
@@ -206,22 +206,22 @@ is observably elsewhere: either the agent reaches for a non-skill tool, or its
 first turn ends with no skill fired. On Claude Code, ``Read`` is exempt,
 because some skills inspect files before routing; on Codex CLI, so are shell
 commands that only read files. Codex CLI exposes skill use as an announcement
-and a read of :file:`.agents/skills/<name>/SKILL.md`, and its provider uses
-those stream signals for the same early kill. Either way the skill body
+and a read of :file:`.agents/skills/<name>/SKILL.md`, and agent-exam uses those
+stream signals for the same early kill. Either way the skill body
 normally does not execute, and you pay for one short routing turn. The negative
 half of this is a skill-target optimization: with an ``mcp_tool`` target,
 positives cut on the first MCP call and negatives run the turn out.
 
-**Shared working directory across attempts, for fixtureless skill triggers.**
-All of their attempts in a run share one working directory. Claude Code embeds
-the working-directory path in its system prompt, so a shared directory means a
-shared cache prefix and a sharp drop in input cost. Fixtured triggers need
-isolation, and with an ``mcp_tool`` target the agent has the time to leave
-files behind. Those get a per-attempt directory like execute tasks, forfeiting
-the cache win.
+**Shared working directory across attempts, for trigger tasks with a skill
+target and no fixture.** All of their attempts in a run share one working
+directory. Claude Code embeds the working-directory path in its system prompt, so
+a shared directory means a shared cache prefix and a sharp drop in input cost.
+Tasks with a fixture need isolation, and with an ``mcp_tool`` target the agent has
+the time to leave files behind. Those get a per-attempt directory like execute
+tasks, forfeiting the cache win.
 
 **Batched dispatch in runs of nothing but those.** The runner dispatches the
-first attempt of every task as a single parallel batch, and waits for it before
-starting all the others. Across tasks both batches fan out fully; within a
-task, the later attempts hit the cache the first one populated. This is skipped
+first attempt of every case as a single parallel batch, and waits for it before
+starting all the others. Across cases both batches fan out fully; within a
+case, the later attempts hit the cache the first one populated. This is skipped
 for runs with any other task, whose own path kills the shared prefix.

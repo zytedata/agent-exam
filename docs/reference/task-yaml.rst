@@ -26,8 +26,8 @@ These appear at the top of any task file.
 ``setup.fixture``
     Name of a directory under :file:`evals/fixtures/`, whose contents are
     copied into the attempt's working directory before the agent starts. Works
-    for both kinds; fixtured triggers forfeit the :ref:`shared-cwd cache
-    optimization <trigger-dispatch>`.
+    for both kinds; trigger tasks with a fixture forfeit the :ref:`shared-cwd
+    cache optimization <trigger-dispatch>`.
 
 ``setup.env``
     Environment-variable overrides for this task. Values set or override, with
@@ -52,8 +52,8 @@ These appear at the top of any task file.
     ``default_task_timeout_seconds``.
 
 ``known_issue``
-    Marks the whole task as an expected failure, or, in a trigger file, every
-    case of it. See :ref:`assertion-meta-fields`.
+    Marks the whole task as an expected failure; for a trigger task, that is
+    every case of it. See :ref:`assertion-meta-fields`.
 
 ``<harness>``
     A harness-specific block, e.g. ``claude_code:``. See
@@ -87,14 +87,14 @@ Trigger-task fields
     server called ``notion``) needs no special spelling.
 
 ``positive``
-    User prompts that should fire the target.
+    User prompts that should lead to the target.
 
 ``negative``
-    User prompts that should not fire it.
+    User prompts that should not.
 
-At least one of ``positive`` and ``negative`` must be non-empty. Each entry is
-a plain prompt string; per-case structural overrides are not supported, though
-a file-level ``setup.fixture:`` applies to every case.
+At least one of ``positive`` and ``negative`` must be non-empty. Each entry is a
+plain prompt string and makes a case of its own; per-case structural overrides
+are not supported, though a top-level ``setup.fixture:`` applies to every case.
 
 ``assertions`` is not used on trigger tasks — the framework generates the
 appropriate assertion per case, ``first_skill`` for positives and
@@ -239,7 +239,7 @@ Checks that a file contains a substring, or matches a regular expression.
 ``tool_called``
 ---------------
 
-Checks that a tool was called at least once, anywhere in the trajectory,
+Checks that a tool was called at least once, anywhere in the transcript,
 including in subagents.
 
 .. code-block:: yaml
@@ -292,8 +292,8 @@ Checks how many times a tool was called.
 ``first_skill``
 ---------------
 
-Asserts that the first skill invocation in the trajectory matches the given
-name. This is what trigger evals generate for their positive cases.
+Asserts that the first skill invocation in the transcript matches the given
+name. This is what trigger tasks generate for their positive cases.
 
 .. code-block:: yaml
 
@@ -311,7 +311,7 @@ name. This is what trigger evals generate for their positive cases.
 Asserts that the given tool is the first MCP tool the agent reached for. Native
 tools are ignored — an agent greps and reads before deciding which tool the
 request calls for — so this fails only when it called some other MCP tool
-first, or none at all. This is what trigger evals with an ``mcp_tool`` target
+first, or none at all. This is what trigger tasks with an ``mcp_tool`` target
 generate for their positive cases.
 
 .. code-block:: yaml
@@ -337,7 +337,7 @@ generate for their positive cases.
 ``mcp_tool_called``
 -------------------
 
-Asserts that an MCP tool was called at least once, anywhere in the trajectory,
+Asserts that an MCP tool was called at least once, anywhere in the transcript,
 including in subagents, and optionally with which arguments. With
 ``arguments``, at least one call must match every entry. A call that failed or
 that was denied counts as well; ``no_permission_errors`` rules out the latter.
@@ -391,8 +391,8 @@ being called one particular way.
 ``skill_not_invoked``
 ---------------------
 
-Asserts that a skill was never invoked anywhere in the trajectory. This is what
-trigger evals generate for their negative cases.
+Asserts that a skill was never invoked anywhere in the transcript. This is what
+trigger tasks generate for their negative cases.
 
 .. code-block:: yaml
 
@@ -401,15 +401,15 @@ trigger evals generate for their negative cases.
 ``skill_invoked``
 -----------------
 
-Asserts that a skill was invoked at least once anywhere in the trajectory,
+Asserts that a skill was invoked at least once anywhere in the transcript,
 subagents included. The inverse of ``skill_not_invoked``.
 
 .. code-block:: yaml
 
     - skill_invoked: github-release
 
-**Behavior in reality-check runs.** A reality-check run drops skills from the
-bundle, so a literal ``skill_invoked: <dropped-skill>`` would always fail and
+**Behavior in reality-check runs.** A reality-check run leaves skills out, so a
+literal ``skill_invoked: <dropped-skill>`` would always fail and
 add noise to the report. To stay useful, the assertion flips when the asserted
 skill is one the run excluded:
 
@@ -436,7 +436,7 @@ excluded skill.
 ``no_permission_errors``
 ------------------------
 
-Asserts that no tool call in the trajectory was blocked by the harness's
+Asserts that no tool call in the transcript was blocked by the harness's
 permission system. It catches skill-side bugs that would nag a real user with
 approval prompts. No tunables.
 
@@ -536,7 +536,8 @@ most tools. Access to files outside of the working directory is denied unless
 
 ``writable_roots``
     Extra paths the ``workspace-write`` sandbox may write to; Codex expands
-    ``~``. This *replaces* the provider-level default rather than extending it.
+    ``~``. This *replaces* the default from :file:`evals/config.yaml` rather than
+    extending it.
     Needed for tools with home-directory caches — uv, for instance, needs
     :file:`~/.cache/uv`.
 
@@ -547,7 +548,7 @@ most tools. Access to files outside of the working directory is denied unless
     to ``allow``) and an optional ``justification``. They apply to command
     requests outside the sandbox, not to the visible tool inventory.
 
-Tool assertions run against the normalized trajectory and should be
+Tool assertions run against the normalized transcript and should be
 Codex-scoped:
 
 .. code-block:: yaml
