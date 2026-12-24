@@ -13,7 +13,7 @@ def build_prompt(
 
     Order is trajectory → final message → criterion. The criterion
     intentionally comes *last* because it's the only section that varies
-    across judges on the same trial — putting it at the end maximizes
+    across judges on the same attempt — putting it at the end maximizes
     Claude's prefix-cache hit rate when a task has multiple judge
     assertions (the common case). For N judges, only criterion N is a
     cache miss after the first; trajectory + final message hit the cache.

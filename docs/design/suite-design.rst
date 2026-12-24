@@ -3,7 +3,8 @@ Suite design
 ============
 
 What good looks like at the suite level — sizing, coverage, prompt realism,
-task clarity, and how the suite doubles as a no-skill baseline.
+task clarity, and how the suite doubles as a baseline without the skill or the
+MCP server.
 
 **Keep the suite small and grounded.** The goal is a safety net you run
 routinely, not an exhaustive specification.
@@ -22,34 +23,46 @@ well:
 Eval prompts should mostly read as prose, even when some users invoke skills
 directly. Direct invocation is worth reserving for two cases: testing
 implementation-detail skills that no realistic user prompt targets, and
-debugging a specific execution path in isolation from triggering.
+debugging a specific execution path in isolation from triggering. The same goes
+for MCP tools: users ask for what they need, not for a call to
+``search_tickets``.
 
 Building the suite
 ==================
 
-**Per skill, start with about three execute tasks** covering the intended use
-cases:
+**Per skill or MCP server, start with about three execute tasks** covering the
+intended use cases:
 
-- **Happy paths** — what the skill is for, in a couple of realistic shapes.
+- **Happy paths** — what the skill or the server is for, in a couple of realistic
+  shapes. For a server, go by what users come to it for and not by its list of
+  tools: a task that takes a search and an update covers both, and how they work
+  together.
 
 - **Real-world failures** — bugs hit during development or reported by users,
   transcribed by hand from the failing session. Each becomes a regression test.
 
 - **Behaviors the description explicitly implies** — if the skill says it asks
-  for confirmation before doing something, a task exercising that is fair game.
+  for confirmation before doing something, or a tool says that it accepts a date
+  in any format, a task exercising that is fair game.
 
-Grow as new real failures accumulate. Ten or more tasks per skill should be the
-*consequence* of that, not a target — enumerating cases pre-emptively builds
-eval debt. Plus one trigger file per user-facing skill, with three to five
+Grow as new real failures accumulate. Ten or more tasks per skill or server
+should be the *consequence* of that, not a target — enumerating cases
+pre-emptively builds eval debt. Plus one trigger task per user-facing skill, and
+one per MCP tool that agents could confuse with another, with three to five
 positive and three to five negative cases; see :doc:`triggers`.
 
-Add a :file:`suite.yml` with ``evaluated_skills`` to make the skill-to-suite
-mapping explicit, even for single-skill suites.
+For a suite that evaluates skills, add a :file:`suite.yml` with
+``evaluated_skills`` to make the skill-to-suite mapping explicit, even for
+single-skill suites. For one that evaluates an MCP server, see
+:doc:`mcp-servers` for what to cover. Every task attaches all the servers your
+project declares, unless it names the ones it needs with ``mcp_servers:``.
 
 What stays out:
 
 - **Speculative edge cases** — wait for an actual failure.
-- **Behavior the skill does not claim.**
+- **Behavior the skill or the server does not claim.**
+- **What a unit test can tell**, such as whether a tool returns the right data
+  for given arguments.
 - **Redundant tasks** — if three tasks exercise the same fixture and code path,
   prune to one or two.
 
@@ -86,25 +99,26 @@ Could you pass it yourself?
     alone, the task is under-specified — either the prompt is too vague or the
     assertions ask for something the input does not support.
 
-No-skill baseline
-=================
+Baseline without the skill or the server
+========================================
 
 A useful side effect of writing realistic, user-style prompts: the same suite
-doubles as a way to see what the agent does *without* the skill.
-``agent-exam <suite> --without-skill`` runs everything with the suite's
-configured skills removed from the bundle, and ``--no-skills`` removes the
-whole library for a true plain-agent baseline.
+doubles as a way to see what the agent does *without* what you evaluate.
+
+- ``agent-exam <suite> --without-skill`` runs everything without staging the
+  skills the suite evaluates.
+- ``--no-skills`` stages none at all.
+- ``--no-mcp`` keeps the skills and attaches no MCP server.
 
 It does not need to pass — that is not the point. The point is to understand
-what the skill actually brings:
+what the skill or the server actually brings:
 
 - Cases the bare agent already handles fine, where the skill may be
-  over-claiming.
+  over-claiming, or where a tool duplicates what the agent can do natively.
 - Cases it handles worse, incorrectly, or expensively.
-- The resource difference: does the skill reduce tokens, wall time and peak
-  context, or add overhead?
+- The resource difference: does the skill or the server reduce tokens, wall time
+  and peak context, or add overhead?
 
-Treat the no-skill comparison as a standard development check rather than a
-niche tool. Tasks that lean on internal commands or private artifacts are
-useless here — the bare agent does not recognize them, so the comparison says
-nothing.
+Treat this comparison as a standard development check rather than a niche tool.
+Tasks that lean on internal commands or private artifacts are useless here — the
+bare agent does not recognize them, so the comparison says nothing.

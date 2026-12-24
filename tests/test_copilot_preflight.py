@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import ClassVar
 
 import pytest
 
@@ -174,6 +175,19 @@ def test_preflight_global_skills_without_skills_dirs_warns(monkeypatch, tmp_path
     assert result.status == "WARN"
     assert "scrape-codegen" in result.hint
     assert "skipping staged-skill clash check" in result.hint
+
+
+def test_preflight_global_skills_cannot_clash_when_nothing_is_staged(
+    monkeypatch, tmp_path
+):
+    class FakeCfg:
+        skills_dirs: ClassVar[list] = []
+
+    result = _run_preflight_check(
+        monkeypatch, tmp_path, ["scrape-codegen"], cfg=FakeCfg()
+    )
+    assert result.status == "OK"
+    assert "none clash" in result.hint
 
 
 def test_preflight_global_skills_clash_with_staged(monkeypatch, tmp_path):

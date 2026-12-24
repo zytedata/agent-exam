@@ -89,6 +89,9 @@ def test_a_failure(root, monkeypatch):
 
 
 def test_a_reality_check(root, monkeypatch):
+    (root / "skills" / "s").mkdir(parents=True)
+    (root / "skills" / "s" / "SKILL.md").write_text("# s")
+    (root / "evals" / "config.yaml").write_text("default_harness: dummy\n")
     ran, rescored, _, verdicts = _run_and_rescore(root, monkeypatch, no_skills=True)
     assert (ran, rescored) == (0, 0)
     assert verdicts == ["fail", "fail"]

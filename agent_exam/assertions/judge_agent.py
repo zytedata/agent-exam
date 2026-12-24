@@ -46,7 +46,7 @@ def check(
         return AssertionResult(
             pass_=False,
             reason=(
-                f"judge_agent: provider {provider.name!r} has no "
+                f"judge_agent: harness {provider.name!r} has no "
                 "safe_judge_tools configured"
             ),
         )

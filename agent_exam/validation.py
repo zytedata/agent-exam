@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
     from .config import Config
     from .mcp import ToolInventory
-    from .tasks import Task
+    from .tasks import SuiteConfig, Task
 
 
 def _git(fixtures_dir: Path, *args: str) -> subprocess.CompletedProcess | None:
@@ -265,6 +265,21 @@ def _fixture_hygiene(
         )
 
     return results
+
+
+def skills_named(tasks: Iterable[Task], suites: Iterable[SuiteConfig]) -> list[str]:
+    """The skills that *tasks* and *suites* are about, which a project without
+    any skills cannot be graded on."""
+    names = {name for suite in suites for name in suite.evaluated_skills or ()}
+    for task in tasks:
+        if task.target_skill:
+            names.add(task.target_skill)
+        names.update(
+            a.parsed_config.skill
+            for a in task.assertions
+            if a.type in ("first_skill", "skill_invoked")
+        )
+    return sorted(names)
 
 
 def validate_suite(

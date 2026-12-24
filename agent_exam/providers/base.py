@@ -172,7 +172,7 @@ class Provider:
         return []
 
     def pre_run_warnings(self, cfg: Config) -> list[CheckResult]:
-        """Warnings the runner prints at run start, before any trials.
+        """Warnings the runner prints at run start, before any attempts.
         Used for things like "you have a conflicting plugin enabled
         globally" that the dev should see before burning tokens.
         """
@@ -189,7 +189,7 @@ class Provider:
         `task_kind` is the task's kind string (e.g. ``"execute"``,
         ``"trigger"``). Providers may adjust defaults accordingly. For example,
         providers should bypass permission checks for trigger tasks, so that
-        trigger evals match real user conditions where our skills may compete
+        trigger tasks match real user conditions where our skills may compete
         with other skills and tools.
 
         Cross-cutting options (env_overrides, extra_args, target_skill,

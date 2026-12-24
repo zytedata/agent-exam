@@ -54,9 +54,11 @@ workspace. Paths are absolute, or relative to the project root:
       - ./skills
 
 It defaults to :file:`skills/` at the project root when that directory exists,
-so most projects can leave it out. When it resolves to nothing — no
-:file:`skills/` directory, nothing configured, and no pre-run hook supplying it
-— the runner raises an error, as it does for a directory that does not exist.
+so most projects can leave it out. That includes projects without skills: a
+project needs skills or :ref:`mcp-servers`, and either is enough.
+
+The runner raises an error if there is neither, if a suite is about a skill and
+there are none, and for a directory that does not exist.
 
 Each :file:`<dir>/<skill-name>/` is copied under the harness's own skill
 discovery path, so the agent loads them without a plugin manifest:
@@ -83,8 +85,8 @@ Pre-run hook
 
 Skills that have to be *built* before they can be evaluated — compiled into
 harness-specific variants, assembled from templates — need the build to happen
-inside the run. That is what the pre-run hook is for, and it keeps agent-exam
-out of your build tooling.
+inside the run, and so does an MCP server that has to be compiled. That is what
+the pre-run hook is for, and it keeps agent-exam out of your build tooling.
 
 Register it in :file:`pyproject.toml`:
 
@@ -109,8 +111,11 @@ or ``None`` to skip any override. ``PreRunRequest`` carries one field,
         build_skills(harness=request.harness, out="build/skills")
         return PreRunResult(skills_dirs=[Path("build/skills")])
 
-Both the runner and ``doctor`` invoke it, so ``doctor`` sees the same skills a
-run would. The value it returns overrides ``skills_dirs`` from
+A hook that builds an MCP server has nothing to return; the server is started
+from the ``command`` it has under :ref:`mcp-servers`.
+
+Both the runner and ``doctor`` invoke it, before they check the servers and the
+skills, so ``doctor`` sees the same ones a run would. The value it returns overrides ``skills_dirs`` from
 :file:`config.yaml`, but not one set in :file:`config.local.yaml`.
 
 .. _providers:
@@ -171,10 +176,10 @@ OpenCode 2.0 or later is needed.
     Keep your own OpenCode setup out of runs: everything in
     :file:`~/.config/opencode`, such as :file:`opencode.json`, plugins,
     :file:`AGENTS.md` and skills, and also :file:`~/.claude/CLAUDE.md` and the
-    skills in :file:`~/.claude/skills`. Defaults to ``true``. Providers and
-    credentials added with ``opencode auth`` keep working.
+    skills in :file:`~/.claude/skills`. Defaults to ``true``. Model
+    providers and credentials added with ``opencode auth`` keep working.
 
-    Set it to ``false`` to use a provider or a model that your
+    Set it to ``false`` to use a model or a model provider that your
     :file:`opencode.json` defines. The MCP servers in there are then attached
     as well.
 
@@ -209,7 +214,7 @@ Codex runs with fixed headless defaults: ``--ask-for-approval never``,
 sandbox. Three things worth knowing:
 
 - ``--ignore-user-config`` does not remove Codex's user-level skill roots, so
-  the provider warns when skills under :file:`$CODEX_HOME/skills` or
+  agent-exam warns when skills under :file:`$CODEX_HOME/skills` or
   :file:`~/.agents/skills` clash with the staged ones.
 
 - A task with MCP servers or ``prefix_rules`` runs under a ``CODEX_HOME`` of its
@@ -338,9 +343,10 @@ What a run does with a default-excluded tag depends on how narrowly it asked:
 ``mcp_servers``
 ===============
 
-MCP servers attached to the agent under evaluation — for skills that depend on
-one, and for evaluating a server's own tools and descriptions. Each entry is
-the standard MCP JSON, so a block copies over from the server's README:
+MCP servers attached to the agent under evaluation — to evaluate a server of
+yours, or for skills that depend on one. This section is the reference; see
+:doc:`../design/mcp-servers` for how to evaluate a server. Each entry is the
+standard MCP JSON, so a block copies over from the server's README:
 
 .. code-block:: yaml
 
@@ -362,7 +368,7 @@ speaks ``sse``.
 ``${VAR}`` in a stdio server's ``command`` or ``args``, or in an ``env`` or
 ``headers`` value, is substituted from the environment agent-exam itself runs
 in, so credentials stay out of the file. A variable that is not set fails the
-run at its start, before any trial — only for the servers that run's tasks
+run at its start, before any attempt — only for the servers that run's tasks
 attach, so a credential is needed by the runs that use it and not by every
 run. ``${PROJECT_ROOT}`` is a builtin, resolved to this project's own root
 regardless of the environment — useful for a local stdio server that runs a

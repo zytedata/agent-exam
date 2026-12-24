@@ -42,17 +42,18 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
 
 ``--model <id>``
     Model id, or an alias declared in ``model_aliases``. Defaults to the
-    provider's ``default_model``.
+    harness's ``default_model``.
 
 ``-k <int>``
-    Attempts per task, at least 1, which is the default.
+    Attempts per task, or per case of a trigger task. At least 1, which is the
+    default.
 
 ``-n <int>``
     Parallelism cap. Defaults to 10; use ``-n 1`` for a fully serial run.
 
 ``--without-skill``
-    Reality-check mode: run the suite with the suite's evaluated skills removed
-    from the bundle. Defaults to ``-k 1``, skips trigger tasks, and exits 0
+    Reality-check mode: run the suite without staging the skills it evaluates.
+    Defaults to ``-k 1``, skips trigger tasks, and exits 0
     whatever the assertions say. The skills to exclude come from
     ``evaluated_skills`` in :file:`suite.yml`, or the suite name when that file
     is absent. Refused when ``skills_dirs`` has none of them, since the run
@@ -60,13 +61,15 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
 
 ``--no-skills``
     Reality-check mode with *every* skill removed, not just the suite's, so the
-    harness runs as a plain agent. Same semantics otherwise. Mutually exclusive
-    with ``--without-skill``.
+    harness runs as a plain agent. Same semantics otherwise, and also refused when
+    there are no skills to remove. Mutually exclusive with ``--without-skill``.
 
 ``--no-mcp``
     Reality-check mode with the skills in place but no MCP server attached, so
     what the servers were doing for the suite shows up as the difference. Skips
-    trigger tasks with a ``tool`` target, which have no MCP call left to make.
+    trigger tasks with an ``mcp_tool`` target, which have no MCP call left to
+    make. ``mcp_tool_called`` and ``first_mcp_tool`` assertions of the other
+    tasks fail.
     Exits 0 whatever the assertions say. Refused when no server is declared,
     and mutually exclusive with the two above — a run that withholds both
     cannot say which of the two the difference is down to.

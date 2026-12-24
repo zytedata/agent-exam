@@ -100,7 +100,7 @@ class ClaudeCodeProvider(Provider):
             # as another config path.
             cmd.extend(["--mcp-config", str(mcp_config)])
         # Always strict, even with no servers of our own: without it the
-        # developer's `~/.claude.json` servers load into the trial, the
+        # developer's `~/.claude.json` servers load into the attempt, the
         # same hermeticity rule that keeps their plugins out.
         cmd.append("--strict-mcp-config")
         allowed = list(provider_options.get("allowed_tools") or [])
@@ -188,11 +188,11 @@ class ClaudeCodeProvider(Provider):
         return load()
 
     def get_global_skills(self) -> list[str] | None:
-        """The skills a trial would have besides the staged ones, or ``None``
+        """The skills an attempt would have besides the staged ones, or ``None``
         if they could not be listed.
 
         They are read off the ``system/init`` event of a session started the
-        way a trial is, in an empty directory. The session is killed on that
+        way an attempt is, in an empty directory. The session is killed on that
         event, before it asks the model anything, so this costs no tokens.
         """
         state = HarnessState(skill_detection_enabled=True)

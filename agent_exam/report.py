@@ -227,4 +227,4 @@ def _provider_skip_reason(a, provider_name: str) -> str | None:
         return None
     if provider_name in a.providers:
         return None
-    return f"provider-specific: {' or '.join(a.providers)} only"
+    return f"harness-specific: {' or '.join(a.providers)} only"

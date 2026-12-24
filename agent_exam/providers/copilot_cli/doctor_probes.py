@@ -83,10 +83,10 @@ def personal_mcp_servers() -> list[str]:
     across every source it merges — user config, installed plugins, built-ins.
 
     ``--additional-mcp-config`` augments those rather than replacing them, so
-    each of these is disabled by name to keep a trial hermetic. Whether one
+    each of these is disabled by name to keep an attempt hermetic. Whether one
     would have loaded is not worth establishing: disabling a server that was
     never going to load costs nothing, while missing one that does breaks the
-    trial.
+    attempt.
 
     Asked of ``copilot`` itself, which knows where each source lives, and
     asked once per process, since every attempt of a run has the same answer
@@ -112,7 +112,7 @@ def check_personal_mcp_servers(cfg=None) -> CheckResult:
             status="WARN",
             hint=(
                 "`copilot mcp list --json` failed; cannot confirm your own "
-                "MCP servers are disabled for this trial"
+                "MCP servers are disabled for this attempt"
             ),
         )
     personal = list(probed)
@@ -135,5 +135,5 @@ def check_personal_mcp_servers(cfg=None) -> CheckResult:
     return CheckResult(
         name="personal mcp servers",
         status="OK",
-        hint=f"{', '.join(personal)} disabled per trial",
+        hint=f"{', '.join(personal)} disabled in every attempt",
     )

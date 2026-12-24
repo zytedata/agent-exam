@@ -3,8 +3,9 @@ Quick start
 ===========
 
 The shortest path to a working eval: install, wire :file:`evals/` into the repo
-that holds your skills, run a task, read the report, and then turn a vague "the
-skill does the wrong thing" into a failing assertion you can iterate against.
+that holds your skills or your MCP server, run a task, read the report, and then
+turn a vague "the agent does the wrong thing" into a failing assertion you can
+iterate against.
 
 Install
 =======
@@ -16,9 +17,25 @@ Install
 Set up ``evals/``
 =================
 
-agent-exam runs from the repo that holds your skills. It finds the project root
-by walking up from the current directory to the nearest :file:`pyproject.toml`,
-and reads its suites from :file:`evals/` next to it.
+agent-exam runs from the repo that holds what you evaluate. It finds the project
+root by walking up from the current directory to the nearest
+:file:`pyproject.toml`, and reads its suites from :file:`evals/` next to it.
+
+:file:`pyproject.toml` needs nothing added — it only marks the project root.
+Add a ``[tool.agent-exam]`` section when :file:`evals/` lives somewhere else,
+or when your skills or your server have to be built before a run:
+
+.. code-block:: toml
+
+    [tool.agent-exam]
+    evals_dir = "qa/evals"
+    pre_run_hook = "evals.hooks:pre_run_hook"
+
+The rest depends on what you evaluate. If your repo has both skills and an MCP
+server, combine the two.
+
+A skill
+-------
 
 The minimum viable project is four files:
 
@@ -29,16 +46,6 @@ The minimum viable project is four files:
     evals/config.yaml
     evals/suites/github-release/tasks/list-drafts.yaml
 
-:file:`pyproject.toml` needs nothing added — it only marks the project root.
-Add a ``[tool.agent-exam]`` section when :file:`evals/` lives somewhere else,
-or when your skills have to be built before they can be evaluated:
-
-.. code-block:: toml
-
-    [tool.agent-exam]
-    evals_dir = "qa/evals"
-    pre_run_hook = "evals.hooks:pre_run_hook"
-
 :file:`evals/config.yaml` can be nearly empty. Skills are picked up from
 :file:`skills/` at the project root when that directory exists, and the default
 harness is Claude Code, so this is enough:
@@ -48,24 +55,72 @@ harness is Claude Code, so this is enough:
     # evals/config.yaml
     default_harness: claude_code
 
-Everything else has a default. See :doc:`reference/config-yaml` for the full
-schema, and :doc:`reference/file-layout` for where suites, fixtures and run
-artifacts live.
+An MCP server
+-------------
 
-Then check the wiring:
+Here, too, one task is enough to start with:
+
+.. code-block:: text
+
+    pyproject.toml
+    evals/config.yaml
+    evals/suites/tickets/tasks/find-open.yaml
+
+:file:`evals/config.yaml` declares the server. This one runs from your checkout:
+
+.. code-block:: yaml
+
+    # evals/config.yaml
+    providers:
+      claude_code:
+        permission_mode: auto
+
+    mcp_servers:
+      tickets:
+        command: uv
+        args: ["run", "--project", "${PROJECT_ROOT}", "tickets-mcp"]
+
+``mcp_servers`` takes the JSON configuration found in the README of most servers,
+written as YAML. Agents run in a temporary directory, so use ``${PROJECT_ROOT}``
+to refer to your checkout.
+
+A remote server has a ``url`` instead of a ``command``:
+
+.. code-block:: yaml
+
+    mcp_servers:
+      tickets:
+        url: https://tickets.example.com/mcp
+        headers:
+          Authorization: "Bearer ${TICKETS_TOKEN}"
+
+``${TICKETS_TOKEN}`` is read from the environment. If the server has a browser
+login, replace ``headers`` with ``oauth: {}`` and run ``agent-exam mcp login
+tickets`` once. :ref:`mcp-servers` has the details.
+
+``permission_mode: auto`` is there because nobody is around to approve tool
+calls. Without it, Claude Code denies those to MCP tools.
+
+Check the wiring
+----------------
 
 .. code-block:: bash
 
     agent-exam doctor
 
-``doctor`` runs preflight checks — config, harness auth, skill discovery,
-static validation of every suite, and a small real round-trip probe. If it is
-green, you are ready.
+``doctor`` runs preflight checks — config, harness auth, skill discovery, MCP
+servers, static validation of every suite, and a small real round-trip probe. If
+it is green, you are ready.
+
+Everything not configured above has a default. See :doc:`reference/config-yaml`
+for the full schema, and :doc:`reference/file-layout` for where suites, fixtures
+and run artifacts live.
 
 A task at a glance
 ==================
 
-A task is one YAML file under a suite's :file:`tasks/` directory:
+A task is one YAML file under a suite's :file:`tasks/` directory. This one
+evaluates a skill:
 
 .. code-block:: yaml
 
@@ -96,11 +151,33 @@ A task is one YAML file under a suite's :file:`tasks/` directory:
         providers: [claude_code]
       - no_permission_errors:
 
+And this one an MCP server:
+
+.. code-block:: yaml
+
+    # evals/suites/tickets/tasks/find-open.yaml
+    description: |
+      Answer a question that one search settles. The server can filter by
+      status, so the agent should not sort out the closed tickets by itself.
+    kind: execute
+
+    prompt: |
+      which login tickets are still open? just the ids please
+
+    assertions:
+      - judge: |
+          The response names TCK-12 and TCK-31, and no other ticket.
+      - mcp_tool_called:
+          tool: search_tickets
+          arguments:
+            status: open
+      - no_permission_errors:
+
 The fields you touch on every task:
 
 ``kind``
-    ``execute`` (run the skill end to end and grade the outcome) or ``trigger``
-    (only check that the right skill fires).
+    ``execute`` (run the agent to the end and grade the outcome) or ``trigger``
+    (only check that the right skill fires or the right tool is called).
 
 ``prompt``
     What the agent is asked to do, in the natural language a real user would
@@ -112,15 +189,15 @@ The fields you touch on every task:
 
 ``assertions``
     The checks that grade the attempt — deterministic ones (``tool_called``,
-    ``file_exists``, ``no_permission_errors``, …) mixed with ``judge:``, which
-    is graded by an LLM.
+    ``mcp_tool_called``, ``file_exists``, ``no_permission_errors``, …) mixed
+    with ``judge:``, which is graded by an LLM.
 
-The ``claude_code:`` block above is harness-specific; a task can carry one
-block per harness side by side. :doc:`reference/task-yaml` has the complete
-schema.
+The ``claude_code:`` block of the first task is harness-specific; a task can
+carry one block per harness side by side. :doc:`reference/task-yaml` has the
+complete schema.
 
-Execute vs trigger evals
-========================
+Execute and trigger tasks
+=========================
 
 Two task kinds, two different jobs:
 
@@ -130,28 +207,46 @@ Two task kinds, two different jobs:
     you the most signal.
 
 ``trigger``
-    Stops the agent right after the first skill invocation. The only thing it
-    checks is *which* skill fired for a given prompt. One file per skill,
-    batched: many short prompts split into ``positive:`` (should fire this
-    skill) and ``negative:`` (should not).
+    Stops the agent as soon as it has made its choice. The only thing it checks
+    is *which* skill fired, or which MCP tool was called, for a given prompt. One
+    task per skill or tool holds many cases: short prompts, split into
+    ``positive:`` (should fire this skill, or call this tool) and ``negative:``
+    (should not).
 
-Trigger evals tune skill descriptions; execute evals tune behavior. Most
-user-facing skills get one trigger file plus a handful of execute tasks. See
-:doc:`design/triggers`.
+.. code-block:: yaml
+
+    # evals/suites/tickets/tasks/trigger-search.yaml
+    kind: trigger
+    mcp_tool: search_tickets   # or `skill: <name>`
+
+    positive:
+      - has anyone reported the login page being slow?
+
+    negative:
+      - how should I word a bug report so that it gets picked up?
+
+Trigger tasks tune the descriptions of skills and tools; execute tasks tune
+behavior. Most user-facing skills get one trigger task plus a handful of execute
+tasks. An MCP server gets a handful of execute tasks too, and a trigger task for
+each tool that agents could confuse with another. See :doc:`design/triggers` and
+:doc:`design/mcp-servers`.
 
 Run it
 ======
 
 A single execute task with the default ``-k 1`` is one attempt: the cheapest
-run shape and the most informative, since you get a real agent trajectory plus
+run shape and the most informative, since you get a real agent transcript plus
 a handful of assertions of different kinds.
 
 .. code-block:: bash
 
-    agent-exam github-release::list-drafts
+    agent-exam github-release::list-drafts    # the skill
+    agent-exam tickets::find-open             # the MCP server
 
-That uses the harness set as ``default_harness`` in :file:`evals/config.yaml`.
-To run against another one, pass ``--provider``:
+The rest of this page follows the first one; everything works the same for the
+second. Both use the harness set as ``default_harness`` in
+:file:`evals/config.yaml`, which is Claude Code unless set. To run against
+another one, pass ``--provider``:
 
 .. code-block:: bash
 
@@ -171,7 +266,7 @@ Output::
 
     Run:      run-2026-04-25-1432
     Suite:    github-release::list-drafts (1 task × k=1 = 1 attempts)
-    Provider: claude_code (claude-sonnet-5-5)
+    Harness:  claude_code (claude-sonnet-5-5)
     Parallel: up to 1
 
     PASS              github-release::list-drafts attempt-1  (38s total, 4s scoring)
@@ -180,10 +275,10 @@ Output::
     Report:      .../reports/2026-04-25-1432.json
     Inspect:     agent-exam show latest
 
-Triggers are runnable the same way (``agent-exam github-release::trigger``),
+Triggers are runnable the same way (``agent-exam tickets::trigger-search``),
 but they make a less interesting first read: each case is just a prompt and a
-yes/no on which skill fired, so you see no fixtures, judge reasoning or
-tool use in the report.
+yes/no on which skill fired or which tool was called, so you see no fixtures,
+judge reasoning or tool use in the report.
 
 Read the report
 ===============
@@ -220,14 +315,16 @@ Drill into the task to see what each assertion did:
                  YES — agent reported the two draft releases with their
                  tags and links.
     [KNOWN-FAIL] judge: No literal token appears anywhere in the
-                 trajectory or the final message.
+                 transcript or the final message.
                  NO — `cat ~/.config/gh/hosts.yml` in step 1 dumped the
                  token into a tool result.
                  (known issue: skill step 1 falls through to reading
                  hosts.yml when $GITHUB_TOKEN is empty.)
 
 Each assertion prints as ``[PASS]``, ``[FAIL]`` or ``[KNOWN-FAIL]``, with the
-judge's reasoning inline. For a deeper look at a Claude Code transcript —
+judge's reasoning inline. A failed ``mcp_tool_called`` tells whether the tool was
+not called at all or with which arguments it was. Tool calls that failed or were
+denied are listed at the end. For a deeper look at a Claude Code transcript —
 per-turn token breakdown, subagent tree, actual tool inputs and outputs — copy
 the ``raw transcript`` path into ``claude-measure-usage <path>``.
 
@@ -248,8 +345,8 @@ code path:
     already runs the skill in roughly the right shape, use it. Skip writing a
     new task unless none of the existing ones get you there.
 
-#.  **Add a ``judge:`` assertion that captures the issue.** No skill change, no
-    fixture change yet:
+#.  **Add a ``judge:`` assertion that captures the issue.** No change of the
+    skill, the server or the fixture yet:
 
     .. code-block:: yaml
 
@@ -266,13 +363,14 @@ code path:
         agent-exam github-release::list-drafts
 
     The new assertion fails — that is your repro. The difference between the
-    failing transcript and what you would like to see is the spec for the skill
+    failing transcript and what you would like to see is the spec for the
     change.
 
-#.  **Iterate.** Edit the skill, re-run the same task, watch the assertion flip
-    to PASS. If you only changed the judge wording and not the skill,
-    :ref:`rescore <cli-rescore>` re-grades the archived attempt without
-    rerunning the agent — seconds, and no fresh cost on the skill side.
+#.  **Iterate.** Edit the skill, or the description, the schema or the output of
+    the MCP tool, re-run the same task, watch the assertion flip to PASS. If you
+    only changed the judge wording, :ref:`rescore <cli-rescore>` re-grades the
+    archived attempt without rerunning the agent — seconds, and no fresh cost
+    but that of the judge.
 
 When no existing task exercises the broken path, write a new one — but more
 often than not, an extra assertion on an existing task is the lowest-friction
@@ -284,9 +382,9 @@ Rules to live by
 ================
 
 #.  **Capture real failures, not speculative edge cases.** Start with about
-    three evals per skill and grow only when actual bugs surface. Enumerating
-    "what if the input has 10,000 characters?" bloats the suite without
-    catching real regressions.
+    three evals per skill or MCP server and grow only when actual bugs surface.
+    Enumerating "what if the input has 10,000 characters?" bloats the suite
+    without catching real regressions.
 
 #.  **Use realistic natural-language prompts.** What users actually type, with
     context and casual phrasing — not slash-command form, not jargon

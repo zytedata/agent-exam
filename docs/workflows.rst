@@ -2,17 +2,18 @@
 Workflows
 =========
 
-Day-to-day workflows during skill development: adding an eval, triaging
-failures, reading what the skill actually did, iterating on graders without
-rerunning the agent, acting on metric drift, the reality-check modes, and
-caveats when iterating fast.
+Day-to-day workflows during the development of a skill or an MCP server: adding
+an eval, triaging failures, reading what the agent actually did, iterating on
+graders without rerunning the agent, acting on metric drift, the reality-check
+modes, and caveats when iterating fast.
 
 agent-exam's output is designed to be useful both to humans and to an agent
 reading stdout — it includes the run directory, report paths, transcript paths
 and structured assertion verdicts. So everything below also works as a one-line
 delegation to your active agent session: *"run the github-release evals and fix
 anything that is failing"*. The agent shells out, opens the failing reports,
-follows the transcript paths, reads the skill source and proposes edits.
+follows the transcript paths, reads the source of the skill or the server and
+proposes edits.
 
 Adding an eval
 ==============
@@ -22,8 +23,8 @@ Two reasons to add a task:
 - **Capture a real failure** so it does not regress — a bug hit during
   development, an issue reported by a user. The eval is a regression test.
 
-- **Pin a new use case** the skill should support, usually paired with feature
-  work on the skill itself. The eval defines what "supported" means; if it does
+- **Pin a new use case** the skill or the server should support, usually paired
+  with feature work on it. The eval defines what "supported" means; if it does
   not pass yet, that is the work to do.
 
 Both follow the same loop:
@@ -39,7 +40,7 @@ Both follow the same loop:
 #.  **Reuse a fixture if you can; build a minimal one if you cannot.** Many
     tasks within a suite share starting state. Reuse keeps fixture maintenance
     bounded and makes it obvious when something genuinely needs new state. A
-    new fixture should hold just the input the skill actually reads, nothing
+    new fixture should hold just the input the agent actually reads, nothing
     extra. Fixtures live under :file:`evals/fixtures/<fixture-name>/` and are
     shared across suites, so give them descriptive, scoped names.
 
@@ -52,14 +53,14 @@ Both follow the same loop:
     Before committing a task, walk through `OpenAI's eval-skills 4-angle
     taxonomy <https://developers.openai.com/blog/eval-skills>`_ (outcome,
     process, style, efficiency). Efficiency is the angle most people forget — a
-    check that the skill stops cleanly without retrying or looping. Any
+    check that the agent stops cleanly without retrying or looping. Any
     assertion type can cover any angle; the taxonomy is a thinking tool.
 
 #.  **Verify the eval discriminates.** A passing assertion on broken code, or
     on a missing feature, measures nothing. Confirm the eval fails against the
-    not-yet-correct state of the skill: for a regression test, check out the
-    commit before the fix; for a new feature, run the eval before implementing
-    it.
+    not-yet-correct state of the skill or the server: for a regression test,
+    check out the commit before the fix; for a new feature, run the eval before
+    implementing it.
 
 #.  **Iterate on flakiness.** Run ``-k 3``. If the verdict flips across
     attempts, tighten the assertion or criterion before committing. See
@@ -79,13 +80,13 @@ When an assertion fails, one of four things is true:
    * - Symptom
      - Cause
      - Fix
-   * - Skill did the wrong thing
+   * - Agent did the wrong thing
      - Genuine regression
-     - Fix the skill
-   * - Skill did the right thing, assertion rejects
+     - Fix the skill or the server; see below for which part of a server
+   * - Agent did the right thing, assertion rejects
      - Assertion too strict
      - Loosen it, or the expected output was wrong
-   * - Skill behaved reasonably, judge says NO
+   * - Agent behaved reasonably, judge says NO
      - Criterion ambiguous or judge off
      - Tighten the criterion, add a counter-example, or bump the judge model
    * - Pass and fail flip on reruns
@@ -96,8 +97,29 @@ Rule of thumb: judge disagreement above roughly 10% on the same task across
 ``-k 3`` attempts means the criterion needs tightening before you ship the
 eval.
 
-When the failure is in the assertion rather than the skill, edit the task YAML
-and re-grade with :ref:`rescore <rescore>` — no need to rerun the agent.
+When the failure is in the assertion, edit the task YAML and re-grade with
+:ref:`rescore <rescore>` — no need to rerun the agent.
+
+With an MCP server, the transcript tells which part of it to look at:
+
+.. list-table::
+   :header-rows: 1
+
+   * - What the agent did
+     - Where to look
+   * - Called another tool, or none
+     - Name and description of the tool, and of the one it called instead
+   * - Called the right tool with the wrong arguments
+     - Input schema: types, enums, descriptions of the parameters
+   * - Called it right and misread the result
+     - What the tool returns: missing fields, unclear names, too much of it
+   * - Repeated a failing call, or gave up
+     - Error message: does it say what to do instead?
+   * - Was denied the call
+     - ``permission_mode`` or ``allowed_tools`` of the task; the server is fine
+
+An attempt that ends as ``error`` because a server did not connect is not about
+the agent at all. ``agent-exam doctor`` helps to find out why.
 
 Reading results
 ===============
@@ -128,14 +150,14 @@ and as ``details.reasoning`` in
 
 .. _rescore:
 
-Iterating on graders without rerunning the skill
+Iterating on graders without rerunning the agent
 ================================================
 
 When you are tweaking a judge criterion or a deterministic assertion, running
-the full eval every time is wasteful — the skill's output has not changed, only
+the full eval every time is wasteful — the agent's output has not changed, only
 the grading has. :ref:`agent-exam rescore <cli-rescore>` re-grades archived
-attempts against the *current* assertion definitions, without invoking the
-skill.
+attempts against the *current* assertion definitions, without running the
+agent.
 
 #.  ``agent-exam <suite>`` — a real run, producing outputs and initial
     verdicts.
@@ -147,8 +169,7 @@ skill.
 
 #.  Repeat 2 and 3 until the verdicts match your judgment.
 
-#.  When the graders are stable, ``agent-exam <suite>`` again to test the skill
-    afresh.
+#.  When the graders are stable, ``agent-exam <suite>`` again for a fresh run.
 
 Each rescore writes a new report alongside the original; the initial verdicts
 stay intact, and those of tasks you did not rescore stay current.
@@ -189,21 +210,23 @@ Decision guide for metric deltas
 --------------------------------
 
 Justified by new functionality
-    The skill now handles an edge case it did not before. Accept it and take a
+    The skill or the server now handles an edge case it did not before. Accept it and take a
     new baseline.
 
 Unexplained
-    Investigate. Longer prompt? Broken caching? Re-reading large files?
+    Investigate. Longer prompt? Broken caching? Re-reading large files? An MCP
+    tool that returns more, or that has to be called more often?
 
 Variance
-    Unchanged skill, metrics moving across attempts. Ignore it within a normal
+    Nothing changed, metrics moving across attempts. Ignore it within a normal
     range; fix the non-determinism if the variance is high.
 
 pass^k drops while pass@k stays
     A reliability problem — a borderline prompt, or a judge flipping.
 
 Peak context climbing over time
-    Documentation creep in the skill files. Worth catching early.
+    Documentation creep in the skill files, or MCP tools with ever longer
+    descriptions and results. Worth catching early.
 
 Nothing gates automatically; you decide.
 
@@ -243,52 +266,58 @@ The middle two differ in an easy-to-miss way: ``agent-exam zyte`` skips the
 ``remote-account`` tasks inside ``zyte``, because that tag is on the tasks
 rather than on the suite. :ref:`tags` has the full table.
 
-Reality check: running without the skill
-========================================
+Reality check: running without the skill or the server
+======================================================
 
-``agent-exam <suite> --without-skill`` runs the suite with the suite's
-configured skills removed from the bundle, to see what the agent does without
-them. The skills to exclude come from ``evaluated_skills`` in
-:file:`suite.yml`, or the suite name when that file is absent. Use it for:
+A reality check runs a suite without what it evaluates, to see what the agent
+does then. Use it for:
 
-- Deciding whether a new skill earns its place against the bare agent.
-- Revisiting whether an old skill is still needed.
-- Debugging — is the skill doing what you think, or would the agent figure it
-  out anyway?
-- Comparing resource usage. A skill that produces the same outcome at three
-  times the cost is worth a look.
+- Deciding whether a new skill or server earns its place against the bare agent.
+- Revisiting whether an old one is still needed.
+- Debugging — is it doing what you think, or would the agent figure it out
+  anyway?
+- Comparing resource usage. A skill or a server that produces the same outcome at
+  three times the cost is worth a look.
 
-``--no-skills`` is the stronger variant: it removes **every** skill under
-``skills_dirs``, not just the suite's. Reach for it when the skill under test
-is part of a workflow — ``--without-skill`` leaves its callers and helpers
-staged, so the agent can still be routed into skill-shaped behavior by whatever
-remains. The two flags are mutually exclusive.
+There are three of them, and they are mutually exclusive:
 
-This is **not a routine check** and **not expected to pass**. It defaults to
-``-k 1``, skips ``kind: trigger`` tasks (no skill, nothing to fire), and heads
-the report with "REALITY CHECK — verdicts informational" to make clear that
-pass/fail is not the point. ``show`` and ``diff`` exclude reality-check runs
-from lift-style comparison against normal runs, since they answer a different
-question.
+``--without-skill``
+    Does not stage the skills the suite evaluates. They come from
+    ``evaluated_skills`` in :file:`suite.yml`, or the suite name when that file
+    is absent.
 
-To compare the two halves like for like, pass ``--no-triggers`` on the
-with-skill run so it covers exactly the same task set:
+``--no-skills``
+    The stronger variant: removes **every** skill under ``skills_dirs``, not just
+    the suite's. Reach for it when the skill under test is part of a workflow —
+    ``--without-skill`` leaves its callers and helpers staged, so the agent can
+    still be routed into skill-shaped behavior by whatever remains.
+
+``--no-mcp``
+    Keeps the skills, and attaches none of the declared :ref:`MCP servers
+    <mcp-servers>`. ``mcp_tool_called`` and ``first_mcp_tool`` assertions always
+    fail then, as there is no tool to call; go by the judges and the metrics.
+
+They are **not routine checks** and **not expected to pass**. The report starts
+with "REALITY CHECK — verdicts informational" to make clear that pass/fail is not
+the point, and failed assertions do not make the run exit with an error. ``show``
+and ``diff`` exclude these runs from lift-style comparison against normal runs,
+since they answer a different question.
+
+Trigger tasks that have nothing left to trigger are skipped: all of them without
+skills, and those with an ``mcp_tool`` target without servers. Skill triggers
+still run with ``--no-mcp``, as routing does not need the tools it routes to.
+
+To compare the two halves like for like, pass ``--no-triggers`` on both runs, so
+that they cover exactly the same task set. The first two modes imply it:
 
 .. code-block:: bash
 
-    agent-exam <suite> --no-triggers      # with the skill
-    agent-exam <suite> --without-skill    # without it
+    agent-exam <suite> --no-triggers           # with everything
+    agent-exam <suite> --without-skill         # without the skill
+    agent-exam <suite> --no-triggers --no-mcp  # without the MCP servers
 
 ``--no-triggers`` on its own is just the trigger filter: normal run mode
-otherwise, skills staged, verdicts still gating the exit code.
-
-``--no-mcp`` asks the same question about the other half of the setup: the
-skills stay staged, but none of the declared :ref:`MCP servers <mcp-servers>`
-is attached, so whatever the servers were doing for the suite shows up as the
-difference. Skill trigger tasks still run — routing does not need the tools it
-routes to — while trigger tasks with a ``tool`` target are skipped, there being
-no MCP call left to make. Like for the other reality checks, failed assertions
-do not make the run exit with an error.
+otherwise, skills staged, servers attached, verdicts still gating the exit code.
 
 Caveats for fast loops
 ======================
@@ -298,13 +327,15 @@ failing cases:
 
 - **Do not over-fit to current failures.** Seeing every failing case at once
   makes it tempting to patch each one literally rather than catch the
-  underlying intent the skill is supposed to encode. The effect is mild on a
-  single iteration and compounds across many, and it is worst in the
-  agent-driven loop, where the agent sees the whole failure set at once.
+  underlying intent the skill or the tool description is supposed to encode. The
+  effect is mild on a single iteration and compounds across many, and it is
+  worst in the agent-driven loop, where the agent sees the whole failure set at
+  once.
 
-- **Review the skill as a whole at the end of the loop.** Once everything
-  passes, read the skill end to end, not just the diff stream. Small per-edit
-  changes can add up to a shifted intent that no individual diff flagged. Ask
-  whether the skill still describes the intended behavior cleanly to an agent
-  that has never seen it. If it reads like workarounds bolted on to satisfy
-  particular evals, restructure — possibly with tighter judge criteria.
+- **Review the whole at the end of the loop.** Once everything passes, read the
+  skill, or the descriptions of all the tools of the server, end to end, not
+  just the diff stream. Small per-edit changes can add up to a shifted intent
+  that no individual diff flagged. Ask whether it still describes the intended
+  behavior cleanly to an agent that has never seen it. If it reads like
+  workarounds bolted on to satisfy particular evals, restructure — possibly with
+  tighter judge criteria.

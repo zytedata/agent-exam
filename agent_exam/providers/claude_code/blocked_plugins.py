@@ -1,6 +1,6 @@
 """Detect blocked Claude Code plugins that would contaminate eval runs.
 
-Trials load only project-level settings, which leaves out the plugins the
+Attempts load only project-level settings, which leaves out the plugins the
 developer has enabled. One can still get in some other way: through managed
 settings, a fixture's own `.claude/settings.json` or `extra_args`. If it ships
 the skills under evaluation, both `<plugin>:<skill>` and the staged `<skill>`

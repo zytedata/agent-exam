@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -311,6 +312,66 @@ def test_a_run_that_cannot_start_leaves_no_run_behind(
     assert _run_dirs(root) == []
 
 
+def test_a_project_with_neither_skills_nor_servers_is_refused(tmp_path):
+    root = _project(tmp_path)
+    shutil.rmtree(root / "skills")
+    with pytest.raises(UsageError, match="nothing to evaluate"):
+        _run(root)
+    assert _run_dirs(root) == []
+
+
+@pytest.mark.parametrize("no_mcp", [False, True])
+def test_a_project_with_only_mcp_servers_runs(tmp_path, monkeypatch, no_mcp):
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    shutil.rmtree(root / "skills")
+    assert _run(root, no_mcp=no_mcp) == 0
+    assert len(_run_dirs(root)) == 1
+
+
+def test_a_hook_can_build_the_server_and_supply_no_skills(tmp_path, monkeypatch):
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    config = "mcp_servers: {s: {command: '${PROJECT_ROOT}/server'}}\n"
+    root = _project(tmp_path, config)
+    shutil.rmtree(root / "skills")
+
+    def build(*args):
+        shutil.copy(sys.executable, root / "server")
+
+    monkeypatch.setattr("agent_exam.runner.call_pre_run_hook", build)
+    assert _run(root) == 0
+
+
+@pytest.mark.parametrize(
+    ("suite_yml", "task", "skill"),
+    [
+        ("evaluated_skills: [a]\n", "prompt: x\n", "a"),
+        ("", "kind: trigger\nskill: b\nnegative: [x]\n", "b"),
+        ("", "prompt: x\nassertions: [{skill_invoked: c}]\n", "c"),
+        ("", "prompt: x\nassertions: [{first_skill: d}]\n", "d"),
+    ],
+)
+def test_a_suite_about_a_skill_needs_skills(
+    tmp_path, monkeypatch, suite_yml, task, skill
+):
+    """MCP servers do not make up for them there."""
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n", t=task)
+    shutil.rmtree(root / "skills")
+    (root / "evals" / "suites" / "demo" / "suite.yml").write_text(suite_yml)
+    with pytest.raises(UsageError, match=f"demo is about {skill}, but there are no"):
+        _run(root)
+    assert _run_dirs(root) == []
+
+
+def test_no_skills_is_refused_when_there_are_none(tmp_path):
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    shutil.rmtree(root / "skills")
+    with pytest.raises(UsageError, match="identical to a normal one"):
+        _run(root, no_skills=True)
+    assert _run_dirs(root) == []
+
+
 def test_nor_does_one_whose_servers_cannot_be_staged(tmp_path, monkeypatch):
     def stage(*args, **kwargs):
         raise UsageError("the token endpoint is down")
@@ -379,6 +440,7 @@ sys.exit(1)
 
 # A shell may start its background jobs with SIGINT ignored.
 _MAIN = """
+import shutil
 import signal
 signal.signal(signal.SIGINT, signal.default_int_handler)
 from agent_exam.cli import main

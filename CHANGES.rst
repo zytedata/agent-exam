@@ -49,8 +49,9 @@ All harnesses
 
 -   A session retried because of a rate limit starts in a clean directory.
 
--   ``--without-skill`` is refused if there is no skill to withhold, and so is
-    any run with a directory in ``skills_dirs`` that does not exist.
+-   ``--without-skill`` and ``--no-skills`` are refused if there is no skill to
+    withhold, and so is any run with a directory in ``skills_dirs`` that does not
+    exist.
 
 -   A run that fails to start no longer leaves a directory behind, which
     ``latest`` then referred to.
@@ -120,6 +121,12 @@ MCP servers
     get the login revoked. A file of logins that cannot be read is reported
     instead of overwritten.
 
+-   A project needs skills or MCP servers, and either is enough. Without skills, a
+    run used to stop until ``skills_dirs`` was set to an empty list.
+
+-   The documentation covers MCP servers on par with skills, with a new page on
+    :doc:`evaluating them <design/mcp-servers>`.
+
 -   ``mcp login`` supports ``${VAR}`` in ``client_id`` and ``scope``, and the
     check of server commands before a run supports it in ``command``.
 
@@ -159,6 +166,9 @@ Grading and reports
 -   ``doctor`` checks the configured judge, and fails if it does not reply.
 
 -   ``show`` exits with status 2 if the run does not have the given suite.
+
+-   Messages use the same words as the documentation: "harness" instead of
+    "provider", as in the header of a run, and "attempt" instead of "trial".
 
 Claude Code
 -----------
