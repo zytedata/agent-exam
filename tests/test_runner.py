@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -311,6 +312,23 @@ def test_a_run_that_cannot_start_leaves_no_run_behind(
     assert _run_dirs(root) == []
 
 
+def test_a_project_with_neither_skills_nor_servers_is_refused(tmp_path):
+    root = _project(tmp_path)
+    shutil.rmtree(root / "skills")
+    with pytest.raises(UsageError, match="nothing to evaluate"):
+        _run(root)
+    assert _run_dirs(root) == []
+
+
+@pytest.mark.parametrize("no_mcp", [False, True])
+def test_a_project_with_only_mcp_servers_runs(tmp_path, monkeypatch, no_mcp):
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    shutil.rmtree(root / "skills")
+    assert _run(root, no_mcp=no_mcp) == 0
+    assert len(_run_dirs(root)) == 1
+
+
 def test_nor_does_one_whose_servers_cannot_be_staged(tmp_path, monkeypatch):
     def stage(*args, **kwargs):
         raise UsageError("the token endpoint is down")
@@ -379,6 +397,7 @@ sys.exit(1)
 
 # A shell may start its background jobs with SIGINT ignored.
 _MAIN = """
+import shutil
 import signal
 signal.signal(signal.SIGINT, signal.default_int_handler)
 from agent_exam.cli import main

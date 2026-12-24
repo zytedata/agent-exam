@@ -744,6 +744,26 @@ def test_no_skills_dir_leaves_skills_dirs_unset(tmp_path, monkeypatch):
     assert load_config().skills_dirs is None
 
 
+def test_a_project_with_mcp_servers_needs_no_skills(tmp_path, monkeypatch):
+    root = _minimal_project(tmp_path)
+    (root / "evals" / "config.yaml").write_text("mcp_servers: {s: {command: sh}}\n")
+    monkeypatch.chdir(root)
+
+    cfg = load_config()
+    assert cfg.skills_dirs == []
+    # The hook of a project that builds its skills still applies.
+    assert cfg._skills_dirs_locked is False
+
+
+def test_mcp_servers_do_not_hide_the_skills_dir(tmp_path, monkeypatch):
+    root = _minimal_project(tmp_path)
+    (root / "skills").mkdir()
+    (root / "evals" / "config.yaml").write_text("mcp_servers: {s: {command: sh}}\n")
+    monkeypatch.chdir(root)
+
+    assert load_config().skills_dirs == [root / "skills"]
+
+
 def test_explicit_skills_dirs_wins_over_the_default(tmp_path, monkeypatch):
     root = _minimal_project(tmp_path)
     (root / "skills").mkdir()

@@ -731,6 +731,15 @@ def test_skills_dirs_missing_is_warn_when_no_hook(tmp_path, monkeypatch):
     assert "skills_dirs not configured" in hints["skills available"]
 
 
+def test_no_skills_next_to_mcp_servers_is_ok(tmp_path, monkeypatch):
+    root = _make_project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    monkeypatch.setattr("agent_exam.commands.doctor.mcp_preflight", lambda cfg, p: [])
+    _exit_code, results = _run(monkeypatch, root)
+    [check] = [r for r in results if r.name == "skills available"]
+    assert check.status == "OK"
+    assert "MCP servers only" in check.hint
+
+
 def _mcp_trigger_project(tmp_path: Path) -> Path:
     root = _make_project(
         tmp_path,

@@ -439,7 +439,8 @@ def _skills_dirs_check(
 
     If configured dirs contain no SKILL.md, FAIL only when those dirs
     came from the hook; otherwise WARN. A hook that returns no
-    skills_dirs is not considered a failure here.
+    skills_dirs is not considered a failure here, and neither is having
+    none next to MCP servers.
     """
     if cfg.skills_dirs is None:
         return [
@@ -447,6 +448,14 @@ def _skills_dirs_check(
                 name="skills available",
                 status="WARN",
                 hint="skills_dirs not configured; set it in evals/config.yaml or return it from your pre_run_hook",
+            )
+        ]
+    if not cfg.skills_dirs and cfg.mcp_servers and not hook_supplied_skills_dirs:
+        return [
+            CheckResult(
+                name="skills available",
+                status="OK",
+                hint="none configured; evaluating MCP servers only",
             )
         ]
 

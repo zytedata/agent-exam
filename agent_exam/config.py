@@ -380,6 +380,10 @@ def load_config(project_root: Path | None = None) -> Config:
         # it needs no configuration. A pre-run hook still overrides this, the
         # same way it overrides an explicit `skills_dirs` in `config.yaml`.
         raw["skills_dirs"] = [project_root / DEFAULT_SKILLS_DIR]
+    elif raw.get("mcp_servers"):
+        # What is under evaluation is an MCP server, so having no skills is
+        # not an oversight to report. A pre-run hook overrides this too.
+        raw["skills_dirs"] = []
 
     # Inject the computed paths so pydantic validates them as fields.
     # YAML shouldn't define these (project_root is per-machine, evals_dir

@@ -376,10 +376,11 @@ def _resolve_skills_dirs(cfg: Config, req: RunRequest) -> Config:
 
     if cfg.skills_dirs is None:
         raise UsageError(
-            "skills_dirs is not configured; put your skills in a `skills/` "
+            "there is nothing to evaluate; put your skills in a `skills/` "
             "directory at the project root, or set skills_dirs in "
             "evals/config.yaml or evals/config.local.yaml, or return it from "
-            "your pre_run_hook"
+            "your pre_run_hook, or, to evaluate an MCP server, declare it "
+            "under mcp_servers in evals/config.yaml"
         )
     missing = [str(d) for d in cfg.skills_dirs if not d.is_dir()]
     if missing:

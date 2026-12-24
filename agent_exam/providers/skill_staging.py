@@ -125,18 +125,7 @@ def check_global_skills_against_staged(
             ),
         )
 
-    skills_dirs = cfg.skills_dirs or []
-    if not skills_dirs:
-        return CheckResult(
-            name=check_name,
-            status="WARN",
-            hint=(
-                f"{', '.join(sorted(set(global_skills)))} loaded globally; "
-                "staged skills are not configured yet, so clash check was skipped"
-            ),
-        )
-
-    staged_names = {name for name, _ in discover_skills(skills_dirs)}
+    staged_names = {name for name, _ in discover_skills(cfg.skills_dirs)}
     return check_skill_clashes(
         global_skills,
         staged_names,

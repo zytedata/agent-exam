@@ -118,6 +118,10 @@ MCP servers
     get the login revoked. A file of logins that cannot be read is reported
     instead of overwritten.
 
+-   A project that declares ``mcp_servers`` no longer needs skills. Without a
+    :file:`skills/` directory, a run used to stop until ``skills_dirs`` was set to
+    an empty list.
+
 -   ``mcp login`` supports ``${VAR}`` in ``client_id`` and ``scope``, and the
     check of server commands before a run supports it in ``command``.
 

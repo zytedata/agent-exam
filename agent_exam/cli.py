@@ -59,7 +59,7 @@ def _parse_suite_spec(spec: str) -> tuple[str, str | None]:
 )
 @click.pass_context
 def cli(ctx: click.Context) -> None:
-    """agent-exam — eval framework for agent skills."""
+    """agent-exam — eval framework for agent skills and MCP servers."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
 
