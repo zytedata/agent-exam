@@ -93,8 +93,8 @@ For an :ref:`MCP server's <mcp-servers>` tool, with ``mcp_tool:`` in place of
       - which tickets do we have about the export button?
 
     negative:
-      # Another tool of the server
-      - Close TCK-12, the fix went out this morning.
+      # Another tool of the server, count_tickets
+      - how many tickets are open right now?
       # Domain-overlap distractor
       - how should I word a bug report so that it gets picked up?
 
@@ -159,8 +159,14 @@ only decisive signal is the turn ending without the call.
 **Tools can run.** Claude Code and Copilot CLI see a call announced before it
 runs; Codex CLI cuts as it starts and OpenCode once it is over, so on those two
 the tool of a positive case does run. In a negative case, any tool other than the
-target runs on every harness: the prompt to close a ticket above does close it.
-Have the server work on data that this cannot hurt.
+target runs on every harness: a prompt to close a ticket does close it. Have the
+server work on data that this cannot hurt, and use records that no other task
+relies on.
+
+**Fair negative cases.** A negative case fails if the target is called at any
+point of the turn, so it has to be a request for which that would be wrong.
+"Close TCK-40, the fix went out" is not one for ``search_tickets``: an agent that
+looks the ticket up first is only being careful.
 
 **Timeouts.** Tool cases get the whole ``default_task_timeout_seconds`` rather
 than the 60-second trigger default. That default assumes a skill fires

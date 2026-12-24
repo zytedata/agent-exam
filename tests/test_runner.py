@@ -329,6 +329,26 @@ def test_a_project_with_only_mcp_servers_runs(tmp_path, monkeypatch, no_mcp):
     assert len(_run_dirs(root)) == 1
 
 
+def test_a_hook_that_supplies_no_skills_is_not_taken_for_having_none(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("agent_exam.runner.call_pre_run_hook", lambda *a: None)
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    shutil.rmtree(root / "skills")
+    (root / "pyproject.toml").write_text("[tool.agent-exam]\npre_run_hook = 'h:h'\n")
+    with pytest.raises(UsageError, match="nothing to evaluate"):
+        _run(root)
+    assert _run_dirs(root) == []
+
+
+def test_no_skills_is_refused_when_there_are_none(tmp_path):
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    shutil.rmtree(root / "skills")
+    with pytest.raises(UsageError, match="identical to a normal one"):
+        _run(root, no_skills=True)
+    assert _run_dirs(root) == []
+
+
 def test_nor_does_one_whose_servers_cannot_be_staged(tmp_path, monkeypatch):
     def stage(*args, **kwargs):
         raise UsageError("the token endpoint is down")

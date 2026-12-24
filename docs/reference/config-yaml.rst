@@ -55,7 +55,8 @@ workspace. Paths are absolute, or relative to the project root:
 
 It defaults to :file:`skills/` at the project root when that directory exists,
 so most projects can leave it out. A project that declares :ref:`mcp-servers` can
-do without skills. When there is nothing to evaluate — no MCP servers, no
+do without skills, as long as no suite names one; if it has a pre-run hook that
+supplies none, set ``skills_dirs`` to ``[]``. When there is nothing to evaluate — no MCP servers, no
 :file:`skills/` directory, no ``skills_dirs``, and no pre-run hook supplying it —
 the runner raises an error, as it does for a directory that does not exist.
 

@@ -54,8 +54,8 @@ positive and three to five negative cases; see :doc:`triggers`.
 For a suite that evaluates skills, add a :file:`suite.yml` with
 ``evaluated_skills`` to make the skill-to-suite mapping explicit, even for
 single-skill suites. For one that evaluates an MCP server, see
-:doc:`mcp-servers` for what to cover. If your project declares several servers,
-have the tasks name the ones they need with ``mcp_servers:``.
+:doc:`mcp-servers` for what to cover. Every task attaches all the servers your
+project declares, unless it names the ones it needs with ``mcp_servers:``.
 
 What stays out:
 
@@ -119,6 +119,6 @@ what the skill or the server actually brings:
 - The resource difference: does the skill or the server reduce tokens, wall time
   and peak context, or add overhead?
 
-Treat this comparison as a standard development check rather than a niche tool. Tasks that lean on internal commands or private artifacts are
-useless here — the bare agent does not recognize them, so the comparison says
-nothing.
+Treat this comparison as a standard development check rather than a niche tool.
+Tasks that lean on internal commands or private artifacts are useless here — the
+bare agent does not recognize them, so the comparison says nothing.

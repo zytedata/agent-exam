@@ -286,6 +286,11 @@ class Config(_StrictModel):
     # `load_config` after validation; preserved across `model_copy`.
     _skills_dirs_locked: bool = PrivateAttr(default=False)
 
+    # True when `skills_dirs` is empty only because the project declares MCP
+    # servers and has no skills to be found. Suites that name a skill after all
+    # fail validation then, see `validate_suite`.
+    _skills_assumed_absent: bool = PrivateAttr(default=False)
+
     def provider(self, name: str) -> ProviderConfig:
         if name not in self.providers:
             self.providers[name] = ProviderConfig()
@@ -371,6 +376,7 @@ def load_config(project_root: Path | None = None) -> Config:
     local_raw = _read_evals_yaml(evals_dir, "config.local.yaml")
     raw = _deep_merge(_read_evals_yaml(evals_dir, "config.yaml"), local_raw)
 
+    skills_assumed_absent = False
     # Resolve relative skills_dirs paths before validation — pydantic's
     # `Path` field has no concept of project_root.
     if "skills_dirs" in raw:
@@ -380,10 +386,12 @@ def load_config(project_root: Path | None = None) -> Config:
         # it needs no configuration. A pre-run hook still overrides this, the
         # same way it overrides an explicit `skills_dirs` in `config.yaml`.
         raw["skills_dirs"] = [project_root / DEFAULT_SKILLS_DIR]
-    elif raw.get("mcp_servers"):
+    elif raw.get("mcp_servers") and not pyproject_section.get("pre_run_hook"):
         # What is under evaluation is an MCP server, so having no skills is
-        # not an oversight to report. A pre-run hook overrides this too.
+        # not an oversight to report. Unless there is a pre-run hook: it is
+        # there to supply them, so a run without them is one where it failed to.
         raw["skills_dirs"] = []
+        skills_assumed_absent = True
 
     # Inject the computed paths so pydantic validates them as fields.
     # YAML shouldn't define these (project_root is per-machine, evals_dir
@@ -408,4 +416,5 @@ def load_config(project_root: Path | None = None) -> Config:
     )
 
     cfg._skills_dirs_locked = "skills_dirs" in local_raw
+    cfg._skills_assumed_absent = skills_assumed_absent
     return cfg

@@ -74,8 +74,11 @@ Tool calls are real. Have the server work on data that you control, such as a
 file in the repo, a local database or a test account. Assertions can then name
 the expected result, and nothing breaks when an agent calls the wrong tool.
 
-- Attempts run in parallel and share whatever is behind the server. Give tasks
-  that change it a ``concurrency_group``; see :doc:`network`.
+- Attempts run in parallel, share whatever is behind the server, and leave it as
+  they changed it. Have tasks that change something work on records that no other
+  task relies on, and restore the data before a run if that is not enough. A
+  ``concurrency_group`` keeps such tasks from running at the same time; see
+  :doc:`network`.
 - Give tasks that work on a live account a tag that is excluded by default; see
   :ref:`tags`.
 - Trigger cases can call tools too, see :ref:`tool-triggers`.
@@ -96,8 +99,8 @@ Trigger tasks check which tool the agent calls first:
       - which tickets do we have about the export button?
 
     negative:
-      # Another tool of this server
-      - Close TCK-12, the fix went out this morning.
+      # Another tool of this server, count_tickets
+      - how many tickets are open right now?
       # No tool at all
       - how should I word a bug report so that it gets picked up?
 
@@ -189,9 +192,9 @@ that leads to one, with a prompt a user could send:
           max: 2
 
 If it fails, look at what the agent got to see: the report lists the calls that
-failed, with their error. It may not be what your code raised. The Python SDK,
-for one, only passes on the message of a ``ToolError``; for any other exception
-the agent is just told that the tool failed.
+failed, with their error. It may not be what your code raised. Version 2 of the
+Python SDK, for one, passes on the message of a ``ToolError``, but takes most
+other exceptions for crashes and only tells the agent that the tool failed.
 
 ``tool_count`` catches an agent that repeats a failing call. It needs the full
 name of the tool, ``mcp__<server>__<tool>``, which is the same on every harness.

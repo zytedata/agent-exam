@@ -177,12 +177,12 @@ The fields you touch on every task:
 
 ``assertions``
     The checks that grade the attempt — deterministic ones (``tool_called``,
-    ``mcp_tool_called``, ``file_exists``, ``no_permission_errors``, …) mixed with
-    ``judge:``, which is graded by an LLM.
+    ``mcp_tool_called``, ``file_exists``, ``no_permission_errors``, …) mixed
+    with ``judge:``, which is graded by an LLM.
 
-The ``claude_code:`` block of the first task is harness-specific; a task can carry one
-block per harness side by side. :doc:`reference/task-yaml` has the complete
-schema.
+The ``claude_code:`` block of the first task is harness-specific; a task can
+carry one block per harness side by side. :doc:`reference/task-yaml` has the
+complete schema.
 
 Execute vs trigger evals
 ========================
@@ -231,8 +231,9 @@ a handful of assertions of different kinds.
     agent-exam tickets::find-open             # the MCP server
 
 The rest of this page follows the first one; everything works the same for the
-second. Both use the harness set as ``default_harness`` in :file:`evals/config.yaml`.
-To run against another one, pass ``--provider``:
+second. Both use the harness set as ``default_harness`` in
+:file:`evals/config.yaml`, which is Claude Code unless set. To run against
+another one, pass ``--provider``:
 
 .. code-block:: bash
 

@@ -379,8 +379,9 @@ def _resolve_skills_dirs(cfg: Config, req: RunRequest) -> Config:
             "there is nothing to evaluate; put your skills in a `skills/` "
             "directory at the project root, or set skills_dirs in "
             "evals/config.yaml or evals/config.local.yaml, or return it from "
-            "your pre_run_hook, or, to evaluate an MCP server, declare it "
-            "under mcp_servers in evals/config.yaml"
+            "your pre_run_hook; to evaluate an MCP server, declare it under "
+            "mcp_servers, and set skills_dirs to [] if you have a pre_run_hook "
+            "that supplies no skills"
         )
     missing = [str(d) for d in cfg.skills_dirs if not d.is_dir()]
     if missing:
@@ -401,6 +402,11 @@ def _skills_to_exclude(
         # "Load nothing" is expressed as "exclude everything": staging then
         # copies no skill dir at all, and `skill_invoked` assertions treat
         # every skill as absent-by-design rather than as a failure.
+        if not available:
+            raise UsageError(
+                "--no-skills: there are no skills under skills_dirs, so the run "
+                "would be identical to a normal one"
+            )
         return available
     excluded: set[str] = set()
     for suite, suite_config in suites.items():

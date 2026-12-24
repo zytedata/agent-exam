@@ -47,8 +47,9 @@ All harnesses
 
 -   A session retried because of a rate limit starts in a clean directory.
 
--   ``--without-skill`` is refused if there is no skill to withhold, and so is
-    any run with a directory in ``skills_dirs`` that does not exist.
+-   ``--without-skill`` and ``--no-skills`` are refused if there is no skill to
+    withhold, and so is any run with a directory in ``skills_dirs`` that does not
+    exist.
 
 -   A run that fails to start no longer leaves a directory behind, which
     ``latest`` then referred to.

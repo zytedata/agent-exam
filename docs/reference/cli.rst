@@ -60,8 +60,8 @@ reserved verb is treated as a suite spec and dispatched to ``run``, so
 
 ``--no-skills``
     Reality-check mode with *every* skill removed, not just the suite's, so the
-    harness runs as a plain agent. Same semantics otherwise. Mutually exclusive
-    with ``--without-skill``.
+    harness runs as a plain agent. Same semantics otherwise, and also refused when
+    there are no skills to remove. Mutually exclusive with ``--without-skill``.
 
 ``--no-mcp``
     Reality-check mode with the skills in place but no MCP server attached, so

@@ -3,9 +3,9 @@ Workflows
 =========
 
 Day-to-day workflows during the development of a skill or an MCP server: adding
-an eval, triaging failures, reading what the agent actually did, iterating on graders without
-rerunning the agent, acting on metric drift, the reality-check modes, and
-caveats when iterating fast.
+an eval, triaging failures, reading what the agent actually did, iterating on
+graders without rerunning the agent, acting on metric drift, the reality-check
+modes, and caveats when iterating fast.
 
 agent-exam's output is designed to be useful both to humans and to an agent
 reading stdout — it includes the run directory, report paths, transcript paths
@@ -58,9 +58,9 @@ Both follow the same loop:
 
 #.  **Verify the eval discriminates.** A passing assertion on broken code, or
     on a missing feature, measures nothing. Confirm the eval fails against the
-    not-yet-correct state of the skill or the server: for a regression test, check out the
-    commit before the fix; for a new feature, run the eval before implementing
-    it.
+    not-yet-correct state of the skill or the server: for a regression test,
+    check out the commit before the fix; for a new feature, run the eval before
+    implementing it.
 
 #.  **Iterate on flakiness.** Run ``-k 3``. If the verdict flips across
     attempts, tighten the assertion or criterion before committing. See
@@ -328,14 +328,14 @@ failing cases:
 - **Do not over-fit to current failures.** Seeing every failing case at once
   makes it tempting to patch each one literally rather than catch the
   underlying intent the skill or the tool description is supposed to encode. The
-  effect is mild on a
-  single iteration and compounds across many, and it is worst in the
-  agent-driven loop, where the agent sees the whole failure set at once.
+  effect is mild on a single iteration and compounds across many, and it is
+  worst in the agent-driven loop, where the agent sees the whole failure set at
+  once.
 
 - **Review the whole at the end of the loop.** Once everything passes, read the
-  skill, or the descriptions of all the tools of the server, end to end, not just
-  the diff stream. Small per-edit
-  changes can add up to a shifted intent that no individual diff flagged. Ask
-  whether it still describes the intended behavior cleanly to an agent that has
-  never seen it. If it reads like workarounds bolted on to satisfy
-  particular evals, restructure — possibly with tighter judge criteria.
+  skill, or the descriptions of all the tools of the server, end to end, not
+  just the diff stream. Small per-edit changes can add up to a shifted intent
+  that no individual diff flagged. Ask whether it still describes the intended
+  behavior cleanly to an agent that has never seen it. If it reads like
+  workarounds bolted on to satisfy particular evals, restructure — possibly with
+  tighter judge criteria.
