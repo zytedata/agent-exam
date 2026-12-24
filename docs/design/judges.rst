@@ -22,7 +22,7 @@ opt out with ``include_trajectory: false`` to grade only on the final response,
 in one assertion or for all of them under ``judge`` in
 :file:`evals/config.yaml`.
 
-It does **not** see the working directory or the content of files the skill
+It does **not** see the working directory or the content of files the agent
 wrote. For those, use a deterministic assertion (``file_exists``,
 ``file_contains``) when the check is a hard fact, or `judge_agent`_ when it
 needs reading and interpretation across files.
@@ -46,7 +46,8 @@ two cases:
 
 Outcome quality
     Does the response answer the question, is the generated schema sensible,
-    does the file the skill wrote actually do what it should?
+    does the file the agent wrote actually do what it should? Did it understand
+    what an MCP tool returned?
 
 Approach quality
     Did the agent handle credentials safely, avoid a known pitfall, follow an
@@ -100,7 +101,7 @@ verdicts in the report, which makes diagnosis easier when one facet fails:
 ===============
 
 When the criterion needs reading and interpretation **across the files the
-skill produced** — comparing two artifacts, checking that a value in one file
+agent produced** — comparing two artifacts, checking that a value in one file
 matches a value in another, validating structure beyond what a regex captures —
 use ``judge_agent``:
 

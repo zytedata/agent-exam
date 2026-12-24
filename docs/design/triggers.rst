@@ -2,23 +2,34 @@
 Trigger evals
 =============
 
-A *trigger eval* tests whether the right skill fires for a given
-natural-language prompt, separately from whether it then executes correctly.
-The runner kills the agent immediately after the first skill invocation, so
-each trigger case is one short turn without skill execution.
+A *trigger eval* tests what the agent reaches for given a natural-language
+prompt, separately from whether it then does the job. The target is one of:
+
+- a **skill**: does the right one fire? What is under test is the skill's
+  description.
+- an **MCP tool**: is the right one called? What is under test is the name and
+  the description of the tool, next to those of all the others.
+
+The runner stops the agent as soon as the decision is made. For a skill, that is
+one short turn without skill execution. For a tool it takes a bit longer, see
+:ref:`tool-triggers`.
 
 Per case that is cheap, but a trigger file is many cases times many attempts,
 and sweeps add up. The :ref:`batched, cache-friendly dispatch
 <trigger-dispatch>` keeps the aggregate manageable; do not assume "trigger"
 means "free".
 
-Trigger evals use a **batched format**: one file per skill, containing many
-short prompts, some marked should-trigger and some should-not. That is more
+Trigger evals use a **batched format**: one file per skill or tool, containing
+many short prompts, some marked should-trigger and some should-not. That is more
 compact than one file per case, since trigger cases share most of their context
 — just a prompt and the expectation.
 
-Which skills need trigger evals
-===============================
+What needs trigger evals
+========================
+
+The general question is who is expected to make the choice. If a user's prompt
+is what should lead to the skill or the tool, you want positive and negative
+coverage.
 
 Not every skill is meant to be triggered by a user prompt. Some are
 **implementation details** invoked by other skills. For those:
@@ -31,13 +42,17 @@ Not every skill is meant to be triggered by a user prompt. Some are
 - Or skip trigger evals altogether if the skill is unambiguous and unlikely to
   be confused with anything user-facing.
 
-The general question is who is expected to invoke the skill. If it is a user
-typing prompts, you want full positive and negative coverage. If it is another
-skill, positive triggers make no sense and negative triggers only matter when
-there is a confusion risk.
+Not every MCP tool needs them either. A positive case is graded on the *first*
+MCP call, so it only suits tools that a request leads to directly. For one that
+is called with the results of another, such as an ``update_ticket`` that needs an
+id from ``search_tickets``, use ``mcp_tool_called`` in an execute task. Of the
+rest, cover those that agents could confuse with another tool of the server, a
+tool of another server or a native one.
 
 Format
 ======
+
+For a skill:
 
 .. code-block:: yaml
 
@@ -64,6 +79,28 @@ Format
       # Domain-overlap distractor
       - How do GitHub release assets differ from artifacts?
 
+For an :ref:`MCP server's <mcp-servers>` tool, with ``mcp_tool:`` in place of
+``skill:``:
+
+.. code-block:: yaml
+
+    # evals/suites/tickets/tasks/trigger-search.yaml
+    kind: trigger
+    mcp_tool: search_tickets   # the tool expected to be called (or not)
+
+    positive:
+      - has anyone reported the login page being slow?
+      - which tickets do we have about the export button?
+
+    negative:
+      # Another tool of the server
+      - Close TCK-12, the fix went out this morning.
+      # Domain-overlap distractor
+      - how should I word a bug report so that it gets picked up?
+
+If several servers have a tool of that name, tell which one is meant with
+``mcp_tool: {server: tickets, tool: search_tickets}``.
+
 Each list entry is a plain string prompt. Per-case structural overrides such as
 a fixture or a timeout are not supported; split into separate files if you need
 different setup.
@@ -87,13 +124,14 @@ Harness blocks work the same as on execute tasks; see
 :ref:`harness-specific-blocks`.
 
 Run trigger evals with ``-k 3`` or higher when checking for routing flakiness —
-the default ``k=1`` gives one shot per prompt and can miss a skill that fires
-nine times out of ten. During rapid iteration ``k=1`` is fine as a smoke test.
+the default ``k=1`` gives one shot per prompt and can miss that a skill fires,
+or a tool is called, only nine times out of ten. During rapid iteration ``k=1``
+is fine as a smoke test.
 
-**Coverage target** for skills that get a trigger file: three to five positive
-and three to five negative cases is a reasonable starting point. Grow when
-triggering bugs actually appear, not pre-emptively. skill-creator's anchor of
-eight to ten of each is reasonable once you are already hitting triggering
+**Coverage target** for skills and tools that get a trigger file: three to five
+positive and three to five negative cases is a reasonable starting point. Grow
+when triggering bugs actually appear, not pre-emptively. skill-creator's anchor
+of eight to ten of each is reasonable once you are already hitting triggering
 ambiguities.
 
 The negatives are the valuable part — they tune description precision. Do
@@ -101,44 +139,33 @@ The negatives are the valuable part — they tune description precision. Do
 trigger and teach the description nothing. Save the negative slots for
 near-misses that share real domain language.
 
-Triggering a tool instead of a skill
-====================================
+.. _tool-triggers:
 
-Swap ``skill:`` for ``mcp_tool:`` when the routing decision under test is a
-call to an :ref:`MCP server's <mcp-servers>` tool, where the thing being
-evaluated is the tool description rather than a skill of yours.
+How tool cases differ
+=====================
 
-.. code-block:: yaml
+Cases with an ``mcp_tool`` target fan out like those with a ``skill`` target, but
+are graded with ``first_mcp_tool`` and ``mcp_tool_not_called``.
 
-    kind: trigger
-    mcp_tool: search   # the tool expected to be called (or not)
+**When a case ends.** Positive cases are about which tool the agent picks, so the
+first MCP call cuts the attempt whichever tool it is, and a case that reaches for
+another tool first fails — the counterpart of grading skills on
+``first_skill``. Native tools are ignored throughout: an agent greps and reads
+before deciding, and cutting on that would settle every case before the routing
+decision is observable. For a negative case even an MCP call decides nothing —
+the agent can call one tool and still reach for the target afterwards — so the
+only decisive signal is the turn ending without the call.
 
-    positive:
-      - Find the invoice we sent in March.
+**Tools can run.** Claude Code and Copilot CLI see a call announced before it
+runs; Codex CLI cuts as it starts and OpenCode once it is over, so on those two
+the tool of a positive case does run. In a negative case, any tool other than the
+target runs on every harness: the prompt to close a ticket above does close it.
+Have the server work on data that this cannot hurt.
 
-    negative:
-      - What does an invoice number look like?
-
-Cases fan out as before, graded with ``first_mcp_tool`` and
-``mcp_tool_not_called``. Positive cases are about which tool the agent picks,
-so the first MCP call cuts the attempt whichever tool it is, and a case that
-reaches for another server's tool first fails — the tool-target counterpart of
-grading skills on ``first_skill``. Native tools are ignored throughout: an
-agent greps and reads before deciding, and cutting on that would settle every
-case before the routing decision is observable. For a negative case even an MCP
-call decides nothing — the agent can call one tool and still reach for the
-target afterwards — so the only decisive signal is the turn ending without the
-call.
-
-Claude Code and Copilot CLI see a call announced before it runs; Codex CLI cuts
-as it starts and OpenCode once it is over, so on those two the tool does run —
-keep that in mind for a tool with side effects. Any tool the agent reaches for
-on the way runs regardless.
-
-Tool cases get the whole ``default_task_timeout_seconds`` rather than the
-60-second trigger default. That default assumes a skill fires immediately;
-here the agent looks around first, and an ``npx``-booted stdio server can spend
-a good part of a minute just starting.
+**Timeouts.** Tool cases get the whole ``default_task_timeout_seconds`` rather
+than the 60-second trigger default. That default assumes a skill fires
+immediately; here the agent looks around first, and an ``npx``-booted stdio
+server can spend a good part of a minute just starting.
 
 Author bias is a real problem
 =============================
@@ -176,8 +203,8 @@ commands that only read files. Codex CLI exposes skill use as an announcement
 and a read of :file:`.agents/skills/<name>/SKILL.md`, and its provider uses
 those stream signals for the same early kill. Either way the skill body
 normally does not execute, and you pay for one short routing turn. The negative
-half of this is a skill-target optimization: with a ``tool:`` target, positives
-cut on the first MCP call and negatives run the turn out.
+half of this is a skill-target optimization: with an ``mcp_tool`` target,
+positives cut on the first MCP call and negatives run the turn out.
 
 **Shared working directory across attempts, for fixtureless skill triggers.**
 All of their attempts in a run share one working directory. Claude Code embeds

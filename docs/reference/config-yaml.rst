@@ -54,9 +54,10 @@ workspace. Paths are absolute, or relative to the project root:
       - ./skills
 
 It defaults to :file:`skills/` at the project root when that directory exists,
-so most projects can leave it out. When it resolves to nothing — no
-:file:`skills/` directory, nothing configured, and no pre-run hook supplying it
-— the runner raises an error, as it does for a directory that does not exist.
+so most projects can leave it out. A project that declares :ref:`mcp-servers` can
+do without skills. When there is nothing to evaluate — no MCP servers, no
+:file:`skills/` directory, no ``skills_dirs``, and no pre-run hook supplying it —
+the runner raises an error, as it does for a directory that does not exist.
 
 Each :file:`<dir>/<skill-name>/` is copied under the harness's own skill
 discovery path, so the agent loads them without a plugin manifest:
@@ -338,9 +339,10 @@ What a run does with a default-excluded tag depends on how narrowly it asked:
 ``mcp_servers``
 ===============
 
-MCP servers attached to the agent under evaluation — for skills that depend on
-one, and for evaluating a server's own tools and descriptions. Each entry is
-the standard MCP JSON, so a block copies over from the server's README:
+MCP servers attached to the agent under evaluation — to evaluate a server of
+yours, or for skills that depend on one. This section is the reference; see
+:doc:`../design/mcp-servers` for how to evaluate a server. Each entry is the
+standard MCP JSON, so a block copies over from the server's README:
 
 .. code-block:: yaml
 

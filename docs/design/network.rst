@@ -10,7 +10,7 @@ unattended.
 Environment variables
 =====================
 
-Every attempt inherits the environment you run agent-exam in, so whatever the
+Every attempt inherits the environment you run agent-exam in, so whatever a
 skill reads from it — a token, a key, an endpoint — is already in place.
 ``setup.env`` adjusts it per task: a string sets or overrides a variable,
 ``null`` removes it.
@@ -113,6 +113,11 @@ the harness actually running is used:
           "gh *": "allow"
     codex_cli:
       network_access: true
+
+The tools of the attached MCP servers need no entry in any of these. Where a
+task has an allowlist, they are added to it. On Claude Code, a task without one
+needs a ``permission_mode``, which can also be set for all tasks in
+:file:`evals/config.yaml`.
 
 For harnesses with per-tool allowlists, anything outside the allowed list is
 blocked or hidden. For Codex, the sandbox and ``network_access`` are the

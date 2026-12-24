@@ -7,7 +7,7 @@
 # Harness used when a run does not pass --provider.
 default_harness: claude_code
 
-# Where the skills under evaluation live. Each entry is staged into the
+# Where the skills under evaluation live, if any. Each entry is staged into the
 # attempt's working directory before the agent starts. Defaults to `./skills`
 # when that directory exists, so most projects can omit this. A repo that has
 # to *build* its skills first can point
@@ -69,12 +69,18 @@ providers:
     judge_model: opencode-go/deepseek-v4.1-flash
     pure: true
 
-# MCP servers attached to the agent under evaluation, in the standard MCP
-# JSON shape. `${VAR}` in an `env` or `headers` value is read from the
-# environment agent-exam runs in, so no credential lives in the file; an unset
-# one fails the run at its start. Tasks attach all of these unless they name a
-# subset with their own `mcp_servers:`.
+# MCP servers attached to the agent under evaluation, whether they are what you
+# evaluate or something your skills need, in the standard MCP JSON shape. A
+# project that has some can do without skills. `${VAR}` in `command`, `args`,
+# `env` and `headers` is read from the environment agent-exam runs in, so no
+# credential lives in the file; an unset one fails the run at its start. Tasks
+# attach all of these unless they name a subset with their own `mcp_servers:`.
 mcp_servers:
+  # A server that runs from this checkout. Agents run in a temporary directory,
+  # so relative paths do not lead here; `${PROJECT_ROOT}` does.
+  my-server:
+    command: uv
+    args: ["run", "--project", "${PROJECT_ROOT}", "my-server"]
   files:
     command: mcp-files
     args: ["--root", "."]

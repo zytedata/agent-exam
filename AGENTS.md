@@ -1,7 +1,8 @@
 # AGENTS.md
 
-`agent-exam` is an eval framework for agent skills. See `README.md` for the
-user-facing overview.
+`agent-exam` is an eval framework for agent skills and MCP servers. See
+`README.md` for the user-facing overview. The two matter equally: docs, examples
+and error messages should not assume that what is evaluated is a skill.
 
 ## Layout
 
@@ -38,7 +39,8 @@ evaluated.
 A repo under evaluation declares `[tool.agent-exam]` in its `pyproject.toml` and
 puts suites under `evals/`. Skills come from `skills_dirs` in
 `evals/config.yaml`, or — when they must be built first — from a `pre_run_hook`
-returning `PreRunResult(skills_dirs=[...])`.
+returning `PreRunResult(skills_dirs=[...])`. MCP servers come from `mcp_servers`
+in the same file; a repo that declares some needs no skills.
 
 ## Working on this repo
 

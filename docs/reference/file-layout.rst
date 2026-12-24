@@ -21,10 +21,11 @@ next to it. Point it somewhere else with ``evals_dir``:
 
     evals/
       config.yaml                 # default harness, judge model, concurrency
-                                  # groups, default timeout, skills_dirs, …
+                                  # groups, default timeout, skills_dirs,
+                                  # mcp_servers, …
       config.local.yaml           # personal overrides — gitignored
 
-      suites/<suite>/             # typically one suite per skill
+      suites/<suite>/             # typically one per skill or MCP server
         suite.yml                 # optional suite-level config
         tasks/
           <task>.yaml             # one task per file
@@ -42,14 +43,17 @@ changing the harness for your own runs:
     # evals/config.local.yaml
     default_harness: opencode
 
-or overriding a single key inside a provider block without repeating the whole
-block:
+or overriding a single key inside a provider block, or in the entry of an MCP
+server, without repeating the whole block:
 
 .. code-block:: yaml
 
     providers:
       claude_code:
         default_model: claude-opus-5-5
+    mcp_servers:
+      tickets:
+        url: http://localhost:8000/mcp
 
 Task files end in :file:`.yaml`. :file:`tasks/*.yml`, :file:`suite.yaml` and
 :file:`config.yml` are rejected rather than ignored, and so are two files that
@@ -69,7 +73,8 @@ avoid collisions.
 ``suite.yml``
 -------------
 
-A suite may carry an optional :file:`suite.yml` declaring suite-level metadata:
+A suite may carry an optional :file:`suite.yml` declaring suite-level metadata.
+A suite that evaluates an MCP server only needs one for its tags:
 
 .. code-block:: yaml
 
@@ -110,7 +115,7 @@ timestamp-based run ids:
         <suite>/<task>/attempt-1/
           trajectory.json         # normalized per-turn record
           raw_stream.jsonl        # the harness's own transcript
-          cwd/                    # archived working tree the skill wrote
+          cwd/                    # archived working tree the agent wrote
           attempt.json            # harness, model, timestamps, metrics, the
                                   # raw transcript path, and whether it ended
                                   # in a timeout or an error

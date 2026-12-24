@@ -3,12 +3,13 @@ Task YAML reference
 ===================
 
 Complete schema for the task files in :file:`evals/suites/<suite>/tasks/`. Two
-task kinds: ``execute`` (run the skill end to end and grade the outcome) and
-``trigger`` (only check which skill fired). Most fields apply to both.
+task kinds: ``execute`` (run the agent to the end and grade the outcome) and
+``trigger`` (only check which skill fired or which MCP tool was called). Most
+fields apply to both.
 
 For design principles, see :doc:`../design/suite-design`,
-:doc:`../design/judges`, :doc:`../design/triggers` and
-:doc:`../design/network`.
+:doc:`../design/judges`, :doc:`../design/triggers`,
+:doc:`../design/mcp-servers` and :doc:`../design/network`.
 
 Top-level fields
 ================
@@ -279,7 +280,8 @@ Checks how many times a tool was called.
         max: 5
 
 ``name`` (required)
-    Tool name.
+    Tool name. For a tool served by an MCP server, that is
+    ``mcp__<server>__<tool>``.
 
 ``exactly``
     Required count. Mutually exclusive with ``min`` and ``max``.
@@ -337,7 +339,11 @@ generate for their positive cases.
 
 Asserts that an MCP tool was called at least once, anywhere in the trajectory,
 including in subagents, and optionally with which arguments. With
-``arguments``, at least one call must match every entry.
+``arguments``, at least one call must match every entry. A call that failed or
+that was denied counts as well; ``no_permission_errors`` rules out the latter.
+
+Always fails under ``--no-mcp``: unlike ``skill_invoked`` in a run without the
+skill, it does not flip.
 
 .. code-block:: yaml
 

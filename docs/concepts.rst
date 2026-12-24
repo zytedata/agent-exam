@@ -7,9 +7,15 @@ A short tour of the vocabulary used throughout the rest of this guide.
 Suites
 ======
 
-A **suite** is the collection of evaluation tasks for one skill. Each suite is
-a directory under :file:`evals/suites/<name>/`, conventionally named after the
-skill it evaluates.
+A **suite** is a collection of evaluation tasks, typically for one skill or one
+MCP server. Each suite is a directory under :file:`evals/suites/<name>/`,
+conventionally named after the skill or the server it evaluates.
+
+What a suite evaluates is available to the agent in every attempt. **Skills** are
+staged from the ``skills_dirs`` of :file:`evals/config.yaml`, :file:`skills/` by
+default, and **MCP servers** are attached if they are declared under
+``mcp_servers`` in the same file. A project needs one or the other, and can have
+both.
 
 Tasks
 =====
@@ -17,19 +23,19 @@ Tasks
 A **task** is one test, defined as a YAML file under the suite's
 :file:`tasks/` directory. A task has:
 
-- A **kind** — either ``execute`` (run the skill end to end and grade the
-  outcome) or ``trigger`` (stop after the first skill invocation and only check
-  which skill fired).
+- A **kind** — either ``execute`` (run the agent to the end and grade the
+  outcome) or ``trigger`` (stop at the first skill invocation or MCP tool call,
+  and only check that it is the right one).
 
 - A **prompt** — what the agent is asked to do.
 
 - A list of **assertions** — checks on what the agent did and what it produced.
   They can look at the response text, the transcript (which tools were called,
-  in what order, with what arguments) and the working directory the skill wrote
-  to. Two families: *deterministic* (``tool_called``, ``file_exists``,
-  ``no_permission_errors``, …) and *judge* (a free-form criterion graded by an
-  LLM — ``judge`` for transcript-only, ``judge_agent`` for criteria that need
-  to read the working directory).
+  in what order, with what arguments) and the working directory the agent wrote
+  to. Two families: *deterministic* (``skill_invoked``, ``mcp_tool_called``,
+  ``file_exists``, ``no_permission_errors``, …) and *judge* (a free-form
+  criterion graded by an LLM — ``judge`` for transcript-only, ``judge_agent``
+  for criteria that need to read the working directory).
 
 - An optional **fixture** — a directory under :file:`evals/fixtures/` copied
   into the attempt's working directory before the agent starts. Reusable across
@@ -44,9 +50,10 @@ suite with ``*``. For each task it produces one or more **attempts**: ``-k 3``
 makes three attempts per task to expose non-determinism. Run artifacts land
 under :file:`evals/runs/<run-id>/`.
 
-The runtime that actually executes the skill is the **harness** — Claude Code,
+The runtime that actually runs the agent is the **harness** — Claude Code,
 Codex CLI, Copilot CLI or OpenCode. agent-exam stages the same skill bundle
-into each harness's project-skill discovery path and normalizes the resulting
+into each harness's project-skill discovery path, attaches the same MCP servers
+in the way that harness configures them, and normalizes the resulting
 transcript. You will see the word *provider* in a few literal YAML and config
 keys; that is the internal name for the adapter that talks to a harness, so
 read it as "harness".
@@ -58,7 +65,7 @@ Each attempt saves two things:
   and judges work the same on every harness, alongside a path to the harness's
   raw form.
 
-- The **working directory** — the filesystem state the skill wrote to during
+- The **working directory** — the filesystem state the agent wrote to during
   the attempt, archived as-is. This is what ``file_exists`` and
   ``file_contains`` assertions read from.
 
@@ -74,7 +81,7 @@ Two outcomes are worth calling out:
 
 ``known_issue``
     Marks an assertion, or a whole task, as expected to fail today — a known
-    skill bug you have not fixed yet. It does not gate the suite. See
+    bug you have not fixed yet. It does not gate the suite. See
     :ref:`assertion-meta-fields`.
 
 ``unexpected_pass``

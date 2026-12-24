@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-exam"
 version = "0.3.0"
-description = "Eval framework for agent skills, across Claude Code, Codex CLI, Copilot CLI and OpenCode"
+description = "Eval framework for agent skills and MCP servers, across Claude Code, Codex CLI, Copilot CLI and OpenCode"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [{ name = "Mikhail Korobov" }]
-keywords = ["agent", "claude-code", "codex", "eval", "llm", "skills"]
+keywords = ["agent", "claude-code", "codex", "eval", "llm", "mcp", "skills"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

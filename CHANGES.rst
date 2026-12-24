@@ -122,6 +122,9 @@ MCP servers
     :file:`skills/` directory, a run used to stop until ``skills_dirs`` was set to
     an empty list.
 
+-   The documentation covers MCP servers on par with skills, with a new page on
+    :doc:`evaluating them <design/mcp-servers>`.
+
 -   ``mcp login`` supports ``${VAR}`` in ``client_id`` and ``scope``, and the
     check of server commands before a run supports it in ``command``.
 
