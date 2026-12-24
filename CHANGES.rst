@@ -11,6 +11,16 @@ runs.
 
 -   Added support for `Pi <https://pi.dev>`__, as the ``pi`` harness.
 
+Requirements
+------------
+
+-   Dropped support for Python 3.10, which no longer gets security fixes.
+
+-   New dependencies: ``anyio``, ``httpx2`` and ``mcp``. ``pydantic`` 2.12 or
+    later is now required. As ``mcp`` has to be 2.2.0 or later, agent-exam can no
+    longer be installed in the same environment as a project that needs
+    ``mcp`` 1.x.
+
 All harnesses
 -------------
 
@@ -83,6 +93,28 @@ Configuration
 MCP servers
 -----------
 
+-   ``doctor`` and the runner now check that the tools ``kind: trigger``
+    tasks target exist, by asking each MCP server the tasks attach for its
+    tools. A target no attached server serves is a FAIL, with the closest
+    names suggested, and a run refuses to start on one; a server that cannot
+    be asked is a warning, and the targets it may serve go unchecked. A missing
+    target of a task with ``setup.env`` is a warning too, as the server may go by
+    that.
+
+    This replaces the guess from the name alone, which failed a bare
+    ``mcp_tool:`` whenever it began with an attached server's name — every
+    tool named after its server, such as ``notion-search`` on a server called
+    ``notion``, tripped it.
+
+-   MCP tools with punctuation in their name, such as ``docs.search``, can be
+    named the way the server announces them on every harness. Claude Code and
+    OpenCode call that one ``docs_search``, which was the only name that matched
+    there. Both now do, as punctuation is no longer compared: for example,
+    ``mcp_tool_not_called: get-doc`` now fails on a call to ``get_doc``.
+
+-   An OAuth token endpoint that answers with something other than JSON is now
+    reported as such, instead of ending ``doctor`` or the run with a traceback.
+
 -   Access tokens are renewed if they would not last for an attempt.
 
 -   Refreshing a login is safe with several runs at the same time, which could
@@ -128,10 +160,6 @@ Grading and reports
 -   ``doctor`` checks the configured judge, and fails if it does not reply.
 
 -   ``show`` exits with status 2 if the run does not have the given suite.
-
--   Assertions and trigger files that name an MCP tool no longer compare the
-    punctuation in its name, which some harnesses replace. For example,
-    ``mcp_tool_not_called: get-doc`` now fails on a call to ``get_doc``.
 
 Claude Code
 -----------

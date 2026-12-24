@@ -6,7 +6,7 @@ Plain text, fixed-width columns. Stdlib only — no `rich`/`tabulate`.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from statistics import median
 from typing import TYPE_CHECKING
 
@@ -84,10 +84,10 @@ def fmt_iso_age(iso: str, now: datetime | None = None) -> str:
         return ""
     try:
         # Accept both "Z" and offset forms.
-        ts = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        ts = datetime.fromisoformat(iso)
     except ValueError:
         return iso
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     delta = now - ts
     s = int(delta.total_seconds())
     if s < 60:
@@ -103,8 +103,8 @@ def iso_duration(started: str, finished: str) -> float | None:
     if not started or not finished:
         return None
     try:
-        a = datetime.fromisoformat(started.replace("Z", "+00:00"))
-        b = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+        a = datetime.fromisoformat(started)
+        b = datetime.fromisoformat(finished)
     except ValueError:
         return None
     return (b - a).total_seconds()

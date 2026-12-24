@@ -218,7 +218,7 @@ def _ts(event: dict) -> float | None:
     if isinstance(ts, str):
         # ISO-8601 strings: convert to epoch seconds for consistency.
         try:
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(ts)
             return dt.timestamp()
         except Exception:
             return None

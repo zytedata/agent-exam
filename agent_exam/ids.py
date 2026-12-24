@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from .errors import UsageError
@@ -16,7 +16,7 @@ def new_run_id(runs_dir: Path, now: datetime | None = None) -> str:
     Uses UTC so that daylight-saving transitions can't cause a later run to
     sort before an earlier one.
     """
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     base = now.strftime("run-%Y-%m-%d-%H%M")
     candidate = base
     suffix = 2

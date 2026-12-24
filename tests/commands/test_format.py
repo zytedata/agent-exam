@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -67,7 +67,7 @@ def test_iso_duration():
 
 
 def test_fmt_iso_age_buckets():
-    now = datetime(2026, 4, 23, 15, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 4, 23, 15, 0, 0, tzinfo=UTC)
     assert fmt_iso_age("2026-04-23T14:59:30+00:00", now=now) == "30s ago"
     assert fmt_iso_age("2026-04-23T14:45:00+00:00", now=now) == "15m ago"
     assert fmt_iso_age("2026-04-23T12:00:00+00:00", now=now) == "3h ago"
