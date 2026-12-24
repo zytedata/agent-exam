@@ -267,9 +267,10 @@ def _fixture_hygiene(
     return results
 
 
-def _skills_named(tasks: list[Task], suite_config: SuiteConfig) -> list[str]:
-    """The skills that a suite can only be graded on if they are staged."""
-    names = set(suite_config.evaluated_skills or ())
+def skills_named(tasks: Iterable[Task], suites: Iterable[SuiteConfig]) -> list[str]:
+    """The skills that *tasks* and *suites* are about, which a project without
+    any skills cannot be graded on."""
+    names = {name for suite in suites for name in suite.evaluated_skills or ()}
     for task in tasks:
         if task.target_skill:
             names.add(task.target_skill)
@@ -286,8 +287,8 @@ def validate_suite(
 ) -> list[CheckResult]:
     """Structural checks for a suite: task files parse, every referenced
     fixture exists on disk and holds nothing git ignores, every
-    `concurrency_group` and every tag is declared, `suite.yml` (if present) is
-    well-formed, and a project that seems to have no skills needs none.
+    `concurrency_group` and every tag is declared, and `suite.yml` (if
+    present) is well-formed.
 
     Returns a list of CheckResult. A FAIL is fatal for a run (the runner
     raises); OK is informational and only `doctor` renders it. No check
@@ -301,7 +302,7 @@ def validate_suite(
     # surface here rather than only when the runner loads it. The tasks cannot
     # be loaded without it.
     try:
-        suite_config = load_suite_config(cfg.evals_dir, suite)
+        load_suite_config(cfg.evals_dir, suite)
     except UsageError as exc:
         return [CheckResult(name=f"{suite}: suite.yml", status="FAIL", hint=str(exc))]
 
@@ -328,18 +329,6 @@ def validate_suite(
             hint=f"{file_count} file(s)",
         )
     )
-
-    if cfg._skills_assumed_absent and (skills := _skills_named(tasks, suite_config)):
-        results.append(
-            CheckResult(
-                name=f"{suite}: skills available",
-                status="FAIL",
-                hint=(
-                    f"about {', '.join(skills)}, but skills_dirs is not configured "
-                    "and there is no skills/ directory at the project root"
-                ),
-            )
-        )
 
     fixtures_dir = cfg.evals_dir / "fixtures"
     seen_fixtures: set[str] = set()

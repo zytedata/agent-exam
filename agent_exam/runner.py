@@ -44,7 +44,12 @@ from .tasks import (
     load_suite_config,
     select_by_tags,
 )
-from .validation import check_trigger_tools, trigger_servers, validate_suite
+from .validation import (
+    check_trigger_tools,
+    skills_named,
+    trigger_servers,
+    validate_suite,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -363,9 +368,12 @@ def _resolve_model(cfg: Config, req: RunRequest) -> str:
     return provider_cfg.resolve_model(req.model or provider_cfg.default_model or "")
 
 
-def _resolve_skills_dirs(cfg: Config, req: RunRequest) -> Config:
+def _resolve_skills_dirs(
+    cfg: Config, req: RunRequest, selection: _Selection, *, has_servers: bool
+) -> Config:
     """*cfg* with the skills directories this run stages from, which the
-    pre-run hook may have built just now."""
+    pre-run hook may have built just now. A project needs skills or MCP servers,
+    and either is enough."""
     hook_result = call_pre_run_hook(cfg, req.provider)
     if (
         hook_result is not None
@@ -375,14 +383,22 @@ def _resolve_skills_dirs(cfg: Config, req: RunRequest) -> Config:
         cfg = cfg.model_copy(update={"skills_dirs": hook_result.skills_dirs})
 
     if cfg.skills_dirs is None:
-        raise UsageError(
-            "there is nothing to evaluate; put your skills in a `skills/` "
-            "directory at the project root, or set skills_dirs in "
-            "evals/config.yaml or evals/config.local.yaml, or return it from "
-            "your pre_run_hook; to evaluate an MCP server, declare it under "
-            "mcp_servers, and set skills_dirs to [] if you have a pre_run_hook "
-            "that supplies no skills"
+        how = (
+            "put your skills in a `skills/` directory at the project root, or set "
+            "skills_dirs in evals/config.yaml or evals/config.local.yaml, or "
+            "return it from your pre_run_hook"
         )
+        if not has_servers:
+            raise UsageError(
+                f"there is nothing to evaluate; {how}, or declare your MCP server "
+                f"under mcp_servers in evals/config.yaml"
+            )
+        if named := skills_named(selection.tasks, selection.suites.values()):
+            raise UsageError(
+                f"{_specs_str(req.specs)} is about {', '.join(named)}, but there "
+                f"are no skills; {how}"
+            )
+        cfg = cfg.model_copy(update={"skills_dirs": []})
     missing = [str(d) for d in cfg.skills_dirs if not d.is_dir()]
     if missing:
         raise UsageError(f"skills_dirs: no such directory: {', '.join(missing)}")
@@ -602,7 +618,9 @@ def run(cfg: Config, req: RunRequest) -> int:
 
     provider = get_provider(req.provider)
     model = _resolve_model(cfg, req)
-    cfg = _resolve_skills_dirs(cfg, req)
+    cfg = _resolve_skills_dirs(
+        cfg, req, selection, has_servers=bool(mcp_servers_declared)
+    )
     skills_to_exclude = _skills_to_exclude(cfg, req, selection.suites)
     _emit_banner(req, skills_to_exclude)
     _check_environment(cfg, provider, tasks)

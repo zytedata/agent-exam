@@ -1,8 +1,8 @@
 """Pre-run hook invocation.
 
-The hook lets a project run arbitrary Python before each eval run — most
-commonly to build/stage skills into a folder and return that folder via
-`PreRunResult.skills_dirs`. Both the runner (before staging) and the
+The hook lets a project run arbitrary Python before each eval run — to build
+skills into a folder and return that folder via `PreRunResult.skills_dirs`, or
+to build an MCP server, with nothing to return. Both the runner (before staging) and the
 doctor command (as a preflight check) invoke the hook through here.
 """
 

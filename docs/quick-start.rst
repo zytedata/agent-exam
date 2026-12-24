@@ -23,7 +23,7 @@ root by walking up from the current directory to the nearest
 
 :file:`pyproject.toml` needs nothing added — it only marks the project root.
 Add a ``[tool.agent-exam]`` section when :file:`evals/` lives somewhere else,
-or when your skills have to be built before they can be evaluated:
+or when your skills or your server have to be built before a run:
 
 .. code-block:: toml
 

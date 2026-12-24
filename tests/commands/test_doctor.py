@@ -731,13 +731,24 @@ def test_skills_dirs_missing_is_warn_when_no_hook(tmp_path, monkeypatch):
     assert "skills_dirs not configured" in hints["skills available"]
 
 
-def test_no_skills_next_to_mcp_servers_is_ok(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("task", "status", "hint"),
+    [
+        ("prompt: x\n", "OK", "MCP servers only"),
+        ("prompt: x\nassertions: [{skill_invoked: a}]\n", "FAIL", "tasks about a"),
+        ("not a task", "OK", "MCP servers only"),
+    ],
+)
+def test_no_skills_next_to_mcp_servers(tmp_path, monkeypatch, task, status, hint):
     root = _make_project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+    tasks = root / "evals" / "suites" / "demo" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "t.yaml").write_text(task)
     monkeypatch.setattr("agent_exam.commands.doctor.mcp_preflight", lambda cfg, p: [])
     _exit_code, results = _run(monkeypatch, root)
     [check] = [r for r in results if r.name == "skills available"]
-    assert check.status == "OK"
-    assert "MCP servers only" in check.hint
+    assert check.status == status
+    assert hint in check.hint
 
 
 def _mcp_trigger_project(tmp_path: Path) -> Path:

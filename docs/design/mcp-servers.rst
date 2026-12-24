@@ -48,7 +48,8 @@ the evals are in:
   checkout. ``${PROJECT_ROOT}`` does.
 
 - Every attempt starts a stdio server of its own, so a run always has your
-  latest edits. A remote server has to be deployed first.
+  latest edits. If it has to be compiled first, a ``pre_run_hook`` can do that;
+  see :doc:`../reference/config-yaml`. A remote server has to be deployed first.
 
 - Nobody is there to approve tool calls. On Claude Code, set
   ``permission_mode``, or ``allowed_tools`` in the task: a list of native tools

@@ -54,11 +54,11 @@ workspace. Paths are absolute, or relative to the project root:
       - ./skills
 
 It defaults to :file:`skills/` at the project root when that directory exists,
-so most projects can leave it out. A project that declares :ref:`mcp-servers` can
-do without skills, as long as no suite names one; if it has a pre-run hook that
-supplies none, set ``skills_dirs`` to ``[]``. When there is nothing to evaluate — no MCP servers, no
-:file:`skills/` directory, no ``skills_dirs``, and no pre-run hook supplying it —
-the runner raises an error, as it does for a directory that does not exist.
+so most projects can leave it out. That includes projects without skills: a
+project needs skills or :ref:`mcp-servers`, and either is enough.
+
+The runner raises an error if there is neither, if a suite is about a skill and
+there are none, and for a directory that does not exist.
 
 Each :file:`<dir>/<skill-name>/` is copied under the harness's own skill
 discovery path, so the agent loads them without a plugin manifest:
@@ -85,8 +85,8 @@ Pre-run hook
 
 Skills that have to be *built* before they can be evaluated — compiled into
 harness-specific variants, assembled from templates — need the build to happen
-inside the run. That is what the pre-run hook is for, and it keeps agent-exam
-out of your build tooling.
+inside the run, and so does an MCP server that has to be compiled. That is what
+the pre-run hook is for, and it keeps agent-exam out of your build tooling.
 
 Register it in :file:`pyproject.toml`:
 
@@ -111,8 +111,11 @@ or ``None`` to skip any override. ``PreRunRequest`` carries one field,
         build_skills(harness=request.harness, out="build/skills")
         return PreRunResult(skills_dirs=[Path("build/skills")])
 
-Both the runner and ``doctor`` invoke it, so ``doctor`` sees the same skills a
-run would. The value it returns overrides ``skills_dirs`` from
+A hook that builds an MCP server has nothing to return; the server is started
+from the ``command`` it has under :ref:`mcp-servers`.
+
+Both the runner and ``doctor`` invoke it, before they check the servers and the
+skills, so ``doctor`` sees the same ones a run would. The value it returns overrides ``skills_dirs`` from
 :file:`config.yaml`, but not one set in :file:`config.local.yaml`.
 
 .. _providers:

@@ -744,68 +744,6 @@ def test_no_skills_dir_leaves_skills_dirs_unset(tmp_path, monkeypatch):
     assert load_config().skills_dirs is None
 
 
-def test_a_project_with_mcp_servers_needs_no_skills(tmp_path, monkeypatch):
-    root = _minimal_project(tmp_path)
-    (root / "evals" / "config.yaml").write_text("mcp_servers: {s: {command: sh}}\n")
-    monkeypatch.chdir(root)
-
-    assert load_config().skills_dirs == []
-
-
-def test_unless_a_hook_is_there_to_supply_them(tmp_path, monkeypatch):
-    root = _minimal_project(tmp_path)
-    (root / "pyproject.toml").write_text(
-        "[tool.agent-exam]\npre_run_hook = 'hooks:build'\n"
-    )
-    (root / "evals" / "config.yaml").write_text("mcp_servers: {s: {command: sh}}\n")
-    monkeypatch.chdir(root)
-
-    assert load_config().skills_dirs is None
-
-
-@pytest.mark.parametrize(
-    ("suite_yml", "task", "skill"),
-    [
-        ("evaluated_skills: [a]\n", "prompt: x\n", "a"),
-        ("", "kind: trigger\nskill: b\nnegative: [x]\n", "b"),
-        ("", "prompt: x\nassertions: [{skill_invoked: c}]\n", "c"),
-        ("", "prompt: x\nassertions: [{first_skill: d}]\n", "d"),
-        ("tags: []\n", "prompt: x\nassertions: [{mcp_tool_called: t}]\n", None),
-    ],
-)
-def test_a_suite_about_a_skill_needs_skills(tmp_path, suite_yml, task, skill):
-    """Next to MCP servers, a missing skills/ is no error by itself."""
-    root = _minimal_project(tmp_path)
-    config = root / "evals" / "config.yaml"
-    config.write_text("mcp_servers: {s: {command: sh}}\n")
-    tasks = root / "evals" / "suites" / "demo" / "tasks"
-    tasks.mkdir(parents=True)
-    (tasks / "t.yaml").write_text(task)
-    (tasks.parent / "suite.yml").write_text(suite_yml)
-
-    def fails() -> list[str]:
-        checks = validate_suite(load_config(root), "demo")
-        return [c.hint for c in checks if c.status == "FAIL"]
-
-    if skill is None:
-        assert fails() == []
-    else:
-        [hint] = fails()
-        assert hint.startswith(f"about {skill}, but skills_dirs is not configured")
-    # An explicit setting is taken at its word.
-    config.write_text(config.read_text() + "skills_dirs: []\n")
-    assert fails() == []
-
-
-def test_mcp_servers_do_not_hide_the_skills_dir(tmp_path, monkeypatch):
-    root = _minimal_project(tmp_path)
-    (root / "skills").mkdir()
-    (root / "evals" / "config.yaml").write_text("mcp_servers: {s: {command: sh}}\n")
-    monkeypatch.chdir(root)
-
-    assert load_config().skills_dirs == [root / "skills"]
-
-
 def test_explicit_skills_dirs_wins_over_the_default(tmp_path, monkeypatch):
     root = _minimal_project(tmp_path)
     (root / "skills").mkdir()

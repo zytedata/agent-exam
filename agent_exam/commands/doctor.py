@@ -16,6 +16,7 @@ Exit codes: 0 all-OK, 2 any FAIL. WARN is informational.
 
 from __future__ import annotations
 
+import contextlib
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,12 +33,18 @@ from ..mcp import tool_inventory
 from ..providers import get_provider
 from ..providers.skill_staging import discover_skills
 from ..schemas import CheckResult
-from ..tasks import list_suites, load_suite
-from ..validation import check_trigger_tools, trigger_servers, validate_suite
+from ..tasks import list_suites, load_suite, load_suite_config
+from ..validation import (
+    check_trigger_tools,
+    skills_named,
+    trigger_servers,
+    validate_suite,
+)
 from ._format import fmt_cost
 
 if TYPE_CHECKING:
     from ..providers.base import Provider
+    from ..tasks import SuiteConfig, Task
 
 
 def run(no_llm: bool = False, provider: str | None = None) -> int:
@@ -53,6 +60,9 @@ def run(no_llm: bool = False, provider: str | None = None) -> int:
         )
         results.extend(hook_checks)
         results.extend(_skills_dirs_check(cfg, hook_supplied_skills_dirs))
+        if cfg.skills_dirs is None and cfg.mcp_servers:
+            # As in a run: none are staged, so none can clash with global ones.
+            cfg = cfg.model_copy(update={"skills_dirs": []})
 
         results.extend(_suite_checks(cfg))
         results.extend(_provider_checks(cfg, effective_provider))
@@ -432,6 +442,17 @@ def _pre_run_hook_check(
     )
 
 
+def _skills_named_by_suites(cfg: Config) -> list[str]:
+    tasks: list[Task] = []
+    suites: list[SuiteConfig] = []
+    for suite in list_suites(cfg.evals_dir):
+        # What cannot be loaded is reported by the suite checks.
+        with contextlib.suppress(UsageError):
+            suites.append(load_suite_config(cfg.evals_dir, suite))
+            tasks.extend(load_suite(cfg.evals_dir, suite))
+    return skills_named(tasks, suites)
+
+
 def _skills_dirs_check(
     cfg: Config, hook_supplied_skills_dirs: bool
 ) -> list[CheckResult]:
@@ -440,22 +461,29 @@ def _skills_dirs_check(
     If configured dirs contain no SKILL.md, FAIL only when those dirs
     came from the hook; otherwise WARN. A hook that returns no
     skills_dirs is not considered a failure here, and neither is having
-    none next to MCP servers.
+    none next to MCP servers, unless there are tasks about a skill.
     """
+    if cfg.mcp_servers and not cfg.skills_dirs and not hook_supplied_skills_dirs:
+        # An explicit empty list is taken at its word, as the runner does.
+        named = _skills_named_by_suites(cfg) if cfg.skills_dirs is None else []
+        return [
+            CheckResult(
+                name="skills available",
+                status="FAIL" if named else "OK",
+                hint=(
+                    f"skills_dirs not configured, but there are tasks about "
+                    f"{', '.join(named)}"
+                    if named
+                    else "none; evaluating MCP servers only"
+                ),
+            )
+        ]
     if cfg.skills_dirs is None:
         return [
             CheckResult(
                 name="skills available",
                 status="WARN",
                 hint="skills_dirs not configured; set it in evals/config.yaml or return it from your pre_run_hook",
-            )
-        ]
-    if not cfg.skills_dirs and cfg.mcp_servers and not hook_supplied_skills_dirs:
-        return [
-            CheckResult(
-                name="skills available",
-                status="OK",
-                hint="none configured; evaluating MCP servers only",
             )
         ]
 

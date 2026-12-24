@@ -329,14 +329,37 @@ def test_a_project_with_only_mcp_servers_runs(tmp_path, monkeypatch, no_mcp):
     assert len(_run_dirs(root)) == 1
 
 
-def test_a_hook_that_supplies_no_skills_is_not_taken_for_having_none(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr("agent_exam.runner.call_pre_run_hook", lambda *a: None)
-    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n")
+def test_a_hook_can_build_the_server_and_supply_no_skills(tmp_path, monkeypatch):
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    config = "mcp_servers: {s: {command: '${PROJECT_ROOT}/server'}}\n"
+    root = _project(tmp_path, config)
     shutil.rmtree(root / "skills")
-    (root / "pyproject.toml").write_text("[tool.agent-exam]\npre_run_hook = 'h:h'\n")
-    with pytest.raises(UsageError, match="nothing to evaluate"):
+
+    def build(*args):
+        shutil.copy(sys.executable, root / "server")
+
+    monkeypatch.setattr("agent_exam.runner.call_pre_run_hook", build)
+    assert _run(root) == 0
+
+
+@pytest.mark.parametrize(
+    ("suite_yml", "task", "skill"),
+    [
+        ("evaluated_skills: [a]\n", "prompt: x\n", "a"),
+        ("", "kind: trigger\nskill: b\nnegative: [x]\n", "b"),
+        ("", "prompt: x\nassertions: [{skill_invoked: c}]\n", "c"),
+        ("", "prompt: x\nassertions: [{first_skill: d}]\n", "d"),
+    ],
+)
+def test_a_suite_about_a_skill_needs_skills(
+    tmp_path, monkeypatch, suite_yml, task, skill
+):
+    """MCP servers do not make up for them there."""
+    monkeypatch.setattr(DummyProvider, "supports_mcp", True, raising=False)
+    root = _project(tmp_path, "mcp_servers: {s: {command: sh}}\n", t=task)
+    shutil.rmtree(root / "skills")
+    (root / "evals" / "suites" / "demo" / "suite.yml").write_text(suite_yml)
+    with pytest.raises(UsageError, match=f"demo is about {skill}, but there are no"):
         _run(root)
     assert _run_dirs(root) == []
 
