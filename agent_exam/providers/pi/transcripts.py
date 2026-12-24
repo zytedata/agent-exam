@@ -97,8 +97,9 @@ def _build_trajectory(events: list[dict], tool_names: ToolNames) -> list[Turn]:
                 ended = _seconds(message.get("timestamp"))
                 if call is not None and ended is not None:
                     call.started_at = ended - (call.duration_ms or 0) / 1000
-        elif kind == "auto_retry_start":
-            # pi drops the failed response from the conversation.
+        elif kind == "auto_retry_start" or event.get("willRetry"):
+            # pi drops the failed response from the conversation, or the one cut
+            # short, if it retries that after making room with a compaction.
             if turn is not None and turns[-1] is turn:
                 turns.pop()
         elif kind == "tool_execution_start":
@@ -209,12 +210,15 @@ def _record_result(call: ToolCallBlock, event: dict) -> None:
 
 def _usages(events: list[dict]) -> Iterator[dict]:
     """Yield the usage of every model call: those of the agent, those its tools
-    made, and those that summarized a conversation grown too long."""
+    made, those that summarized a conversation grown too long, and those that
+    only kept the prompt cache from expiring."""
     for event in events:
         if event["type"] == "message_end":
             source = event.get("message")
         elif event["type"] == "compaction_end":
             source = event.get("result")
+        elif event["type"] == "entry_appended":
+            source = event.get("entry")
         else:
             continue
         yield (source or {}).get("usage") or {}

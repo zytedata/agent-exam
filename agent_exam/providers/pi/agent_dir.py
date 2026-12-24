@@ -33,11 +33,13 @@ agent's commands, and may hold a ``pi`` that does not work from elsewhere."""
 _SHARED_SETTINGS = (
     "defaultProvider",
     "defaultModel",
+    "enabledModels",
     "httpProxy",
     "httpIdleTimeoutMs",
     "websocketConnectTimeoutMs",
 )
-"""The default model, and what it can take to reach it."""
+"""The default model, and what it can take to reach it. Of the models enabled, if
+only some are, pi starts with the first unless the default is one of them."""
 
 
 def developer_agent_dir(env: Mapping[str, str]) -> Path:

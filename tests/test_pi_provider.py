@@ -16,6 +16,7 @@ from agent_exam.errors import (
     FrameworkError,
     ProviderTimeout,
     RateLimitError,
+    RateLimitExhausted,
     UsageError,
 )
 from agent_exam.judge.dispatch import JudgeCall, call_judge
@@ -224,6 +225,7 @@ def test_a_run_sees_none_of_the_developers_customizations(pi, cwd):
             {
                 "defaultProvider": "zai",
                 "defaultModel": "glm-5.3",
+                "enabledModels": ["zai/*"],
                 "httpProxy": "http://proxy:3128",
                 "packages": ["npm:my-extension"],
             }
@@ -237,6 +239,7 @@ def test_a_run_sees_none_of_the_developers_customizations(pi, cwd):
     assert json.loads(seen["files"]["settings.json"]) == {
         "defaultProvider": "zai",
         "defaultModel": "glm-5.3",
+        "enabledModels": ["zai/*"],
         "httpProxy": "http://proxy:3128",
     }
 
@@ -406,12 +409,50 @@ def test_a_failed_request_is_an_error_despite_the_zero_exit(pi, cwd):
         "Throttling error: Too many tokens, please wait before trying again.",
         'OpenAI API error (429): {"code":"slow_down"}',
         "Request rate increased too quickly",
+        '503: {"message":"The model is at capacity"}',
+        # These have a word on quotas and billing, but are over in no time.
+        (
+            "429: You exceeded your current quota, please check your plan and "
+            "billing details. Quota exceeded for metric: requests. Please retry in "
+            "43.6s."
+        ),
+        (
+            "429: Rate limit reached for m. Please try again in 6m0s. You can add a "
+            "payment method at https://platform.openai.com/account/billing."
+        ),
     ],
 )
 def test_rate_limits_are_told_apart_for_the_retry_loop(pi, cwd, error):
     pi.behave(_failure(error))
 
     with pytest.raises(RateLimitError):
+        _invoke(cwd)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        '429: {"type":"GoUsageLimitError","message":"Monthly usage limit reached."}',
+        '429: {"code":"1308","message":"Your limit will reset at 18:00"}',
+        '429: {"code":"insufficient_quota","message":"You exceeded your quota"}',
+        "You've reached your ChatGPT workspace's usage limit.",
+        "Usage limit reached. Try again in 3 hours.",
+        "429 You've reached your monthly Google AI Ultra allowance.",
+        '402: {"message":"Insufficient Balance"}',
+        "OpenAI API error (402): pay first",
+    ],
+)
+def test_a_used_up_plan_ends_the_run(pi, cwd, error):
+    pi.behave(_failure(error))
+
+    with pytest.raises(RateLimitExhausted):
+        _invoke(cwd)
+
+
+def test_an_aborted_request_is_not_graded(pi, cwd):
+    pi.behave(_reply("half an ans", stopReason="aborted"))
+
+    with pytest.raises(FrameworkError, match="request aborted"):
         _invoke(cwd)
 
 

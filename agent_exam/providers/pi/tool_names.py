@@ -22,7 +22,7 @@ class ToolNames:
     pi spells an MCP tool ``mcp__<server>__<tool>`` as well, but with every
     character that a script identifier cannot hold replaced by ``_``, so
     ``get-doc`` of ``my-files`` becomes ``mcp__my_files__get_doc``. A name that
-    is too long or already taken ends in a hash instead.
+    is too long, or that several tools would have, ends in a hash instead.
 
     The original names come with the result of a call that ran. Until one has,
     the *target* of the trigger being run is recognized by what pi makes of it,

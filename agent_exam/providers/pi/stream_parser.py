@@ -21,6 +21,7 @@ _KEPT_EVENTS = frozenset(
         "tool_execution_end",
         "auto_retry_start",
         "compaction_end",
+        "entry_appended",
     }
 )
 """The events a trajectory and its metrics are built from. The rest are partial

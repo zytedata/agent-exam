@@ -201,13 +201,20 @@ def test_ids_reused_across_turns_do_not_mix_up_results():
     assert calls == [("a", "A"), ("b", "B")]
 
 
-def test_a_retried_response_leaves_the_trajectory_but_not_the_bill():
+@pytest.mark.parametrize(
+    ("stop_reason", "retry"),
+    [
+        ("error", {"type": "auto_retry_start", "attempt": 1}),
+        ("length", {"type": "compaction_end", "reason": "overflow", "willRetry": True}),
+    ],
+)
+def test_a_retried_response_leaves_the_trajectory_but_not_the_bill(stop_reason, retry):
     usage = {"input": 10, "output": 5, "totalTokens": 15, "cost": {"total": 0.25}}
 
     result = _build(
         _message("user", _text("hi")),
-        _message("assistant", _text("partial"), stopReason="error", usage=usage),
-        {"type": "auto_retry_start", "attempt": 1},
+        _message("assistant", _text("partial"), stopReason=stop_reason, usage=usage),
+        retry,
         _message("assistant", _text("whole"), stopReason="stop", usage=usage),
     )
 
@@ -219,7 +226,8 @@ def test_a_retried_response_leaves_the_trajectory_but_not_the_bill():
 
 
 def test_calls_to_the_model_outside_of_turns_are_paid_for_too():
-    """Those that a tool made, and that summarized a long conversation."""
+    """Those that a tool made, that summarized a long conversation, and that kept
+    the prompt cache warm."""
 
     def usage(tokens: int) -> dict:
         return {"input": tokens, "totalTokens": tokens, "cost": {"total": tokens / 8}}
@@ -229,12 +237,14 @@ def test_calls_to_the_model_outside_of_turns_are_paid_for_too():
         _end("c", "codemode", _text("ok"), durationMs=1),
         _message("toolResult", _text("ok"), toolCallId="c", usage=usage(200)),
         {"type": "compaction_end", "result": {"summary": "…", "usage": usage(20)}},
-        {"type": "compaction_end", "aborted": True},
+        {"type": "compaction_end", "aborted": True, "willRetry": False},
+        {"type": "entry_appended", "entry": {"type": "usage", "usage": usage(8)}},
+        {"type": "entry_appended", "entry": {"type": "custom", "data": {}}},
         _message("assistant", _text("done"), usage=usage(2)),
     )
 
-    assert result.metrics.tokens.input == 232
-    assert result.metrics.cost_usd == 29
+    assert result.metrics.tokens.input == 240
+    assert result.metrics.cost_usd == 30
     assert result.metrics.peak_context == 10
     assert result.metrics.turn_count == 2
 

@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, ClassVar
 
 from ..._models import _StrictModel
 from ...config import McpHttpServer
-from ...errors import FrameworkError, RateLimitError, UsageError
+from ...errors import (
+    FrameworkError,
+    RateLimitError,
+    RateLimitExhausted,
+    UsageError,
+)
 from ...mcp import render_mcp_json, resolve_servers
 from ...schemas import CheckResult
 from ..base import Provider
@@ -24,13 +29,31 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+    from ...errors import AgentExamError
     from ...schemas import RunResult
 
+# A plan or a budget that is used up: another try soon after gets no further.
+# The wordings are those pi goes by to not retry a request, in `utils/retry.js`
+# of its `pi-ai` package, and a few alike.
+_PLAN_EXHAUSTED_RE = re.compile(
+    r"usage.?limit|quota exceeded|available balance|billing"
+    r"|insufficient.(?:quota|balance|credits|funds)|out of (?:budget|credits)"
+    r"|reached (?:your monthly|today's) .*?(?:allowance|limit)"
+    r"|google ai ultra (?:allowance|plan)"
+    # Z.ai has a code for it, and there is the status "Payment Required".
+    r'|"code"\s*:\s*"?1308(?![0-9])|(?:^|\()402\b',
+    re.IGNORECASE,
+)
+# Some providers mention quotas and billing in short-lived limits too.
+_RETRY_SOON_RE = re.compile(
+    r"(?:retry|try again) in (?:\d+m)?[\d.]+ ?(?:m?s|sec(?:ond)?s?)\b", re.IGNORECASE
+)
 _RATE_LIMIT_RE = re.compile(
     # The status may come after the name of the provider, but must not be part
     # of a longer number or id.
     r"(?<![a-z0-9])(?:429|529)(?![a-z0-9])"
-    r"|rate.?limit|too many requests|overloaded"
+    r"|rate.?limit|too many requests|overloaded|at capacity"
+    r"|server_busy|servers are currently busy|experiencing high demand"
     r"|^throttling error:|rate increased too quickly",
     re.IGNORECASE,
 )
@@ -101,8 +124,9 @@ class PiProvider(Provider):
                 state=state,
                 drain_stdout=partial(drain_stream, state=state, raw_path=raw_path),
                 timeout_seconds=timeout_seconds,
-                # Over stdin, pi takes the prompt as it is. On the command line
-                # a leading `-` or `@` has a meaning of its own.
+                # Over stdin, pi takes the prompt as it is, but for whitespace
+                # around it. On the command line a leading `-` or `@` has a
+                # meaning of its own.
                 prompt=prompt,
             )
 
@@ -221,10 +245,23 @@ def _raise_for_failure(returncode: int, state: StreamState) -> None:
         raise FrameworkError(
             f"pi finished without a response. stderr tail:\n{state.stderr_text()}"
         )
-    if messages[-1].get("stopReason") == "error":
-        error = messages[-1].get("errorMessage") or "no detail"
-        error_type = RateLimitError if _RATE_LIMIT_RE.search(error) else FrameworkError
-        raise error_type(f"pi could not get a response from the model: {error}")
+    stop_reason = messages[-1].get("stopReason")
+    if stop_reason in ("error", "aborted"):
+        error = messages[-1].get("errorMessage") or f"request {stop_reason}"
+        raise _failure_type(error)(
+            f"pi could not get a response from the model: {error}"
+        )
+
+
+def _failure_type(error: str) -> type[AgentExamError]:
+    """The error that a request that failed for good with *error* is."""
+    if _RETRY_SOON_RE.search(error):
+        return RateLimitError
+    if _PLAN_EXHAUSTED_RE.search(error):
+        return RateLimitExhausted
+    if _RATE_LIMIT_RE.search(error):
+        return RateLimitError
+    return FrameworkError
 
 
 def _literal(value: str) -> str:
