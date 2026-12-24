@@ -7,9 +7,9 @@ Eval framework for agent skills. Point it at a repo of skills and a suite of
 YAML tasks, and it runs them against a real agent CLI, grades the resulting
 transcript, and reports verdicts plus cost and token metrics.
 
-Supported harnesses: **Claude Code**, **Codex CLI**, **Copilot CLI** and
-**OpenCode**. Each runs as a subprocess against your existing subscription or
-login — no pay-per-token API key is required.
+Supported harnesses: **Claude Code**, **Codex CLI**, **Copilot CLI**,
+**OpenCode** and **Pi**. Each runs as a subprocess against your existing
+subscription or login — no pay-per-token API key is required.
 
 ## Intended use
 

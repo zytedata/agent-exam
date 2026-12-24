@@ -355,7 +355,7 @@ def test_a_bare_target_no_attached_server_serves_fails_with_the_likely_fix(tmp_p
     ]
 
 
-@pytest.mark.parametrize("target", ["docs.search", "docs_search"])
+@pytest.mark.parametrize("target", ["docs.search", "docs_search", "docs-search"])
 def test_a_tool_with_a_dot_can_be_named_either_way(tmp_path, target):
     """Some harnesses call it by the one name, and some by the other."""
     from agent_exam.mcp import ToolInventory
@@ -369,13 +369,13 @@ def test_a_tool_with_a_dot_can_be_named_either_way(tmp_path, target):
     )
 
     assert check.status == "OK"
-    for spelling in ("docs.search", "docs_search"):
+    for spelling in ("docs.search", "docs_search", "docs-search"):
         for server in (None, "files"):
             assert is_mcp_tool_target(
                 f"mcp__files__{spelling}", mcp_tool_target(target, server)
             )
     assert not is_mcp_tool_target(
-        "mcp__files__docs-search", mcp_tool_target(target, None)
+        "mcp__files__docsearch", mcp_tool_target(target, None)
     )
     assert not is_mcp_tool_target(
         "mcp__x__docs_search", mcp_tool_target(target, "files")

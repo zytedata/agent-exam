@@ -4,7 +4,7 @@ agent-exam
 
 agent-exam grades agent skills. You give it a library of skills and a set of
 YAML tasks; it runs each task against a real agent CLI — Claude Code, Codex
-CLI, Copilot CLI or OpenCode — and reports per-assertion verdicts alongside
+CLI, Copilot CLI, OpenCode or Pi — and reports per-assertion verdicts alongside
 cost, token and wall-time metrics.
 
 The harnesses run as subprocesses against your existing subscription or login,

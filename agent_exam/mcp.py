@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -383,20 +384,22 @@ def mcp_tool_target(tool: str, server: str | None) -> str:
     return join_canonical_tool_name(server or _ANY_SERVER, tool)
 
 
-def _as_offered(tool: str) -> str:
-    return "".join(
-        c if c.isascii() and (c.isalnum() or c in "_-") else "_" for c in tool
-    )
+def as_identifier(tool: str) -> str:
+    """Spell *tool* the way harnesses do that cannot show the model its name as
+    it is, for a hyphen or a dot in it."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", tool)
 
 
 def same_tool_name(one: str, other: str) -> bool:
     """Whether two names, without their server, are of the same tool.
 
-    A server may use characters that models do not accept in the name of a
-    tool, such as the dot in ``docs.search``. Claude Code and OpenCode offer
-    that tool as ``docs_search``, while Copilot CLI reports it as it is.
+    A server may use characters in the name of a tool that not every harness
+    can offer to the model. Claude Code and OpenCode offer ``docs.search`` as
+    ``docs_search``, and Pi does the same to ``docs-search``, while Copilot CLI
+    reports both as they are. What the server calls the tool is not always known
+    then, so names are told apart only by what :func:`as_identifier` keeps.
     """
-    return _as_offered(one) == _as_offered(other)
+    return as_identifier(one) == as_identifier(other)
 
 
 def is_mcp_tool_target(name: str, target: str) -> bool:

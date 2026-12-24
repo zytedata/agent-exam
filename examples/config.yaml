@@ -69,6 +69,11 @@ providers:
     judge_model: opencode-go/deepseek-v4.1-flash
     pure: true
 
+  pi:
+    # `pi --list-models` prints the ids available to you.
+    default_model: opencode-go/deepseek-v4.1-flash
+    judge_model: opencode-go/deepseek-v4.1-flash
+
 # MCP servers attached to the agent under evaluation, in the standard MCP
 # JSON shape. `${VAR}` in an `env` or `headers` value is read from the
 # environment agent-exam runs in, so no credential lives in the file; an unset

@@ -115,9 +115,14 @@ read-only inspection surface depends on the harness:
 - Claude Code: ``Read``, ``Glob``, ``Grep``.
 - OpenCode: ``read``, ``glob``, ``grep``.
 - Copilot CLI: ``view``, ``glob``, ``grep``.
+- Pi: ``read``, ``grep``, ``find``, ``ls``.
 - Codex CLI: no native read/glob/grep-only surface, so the judge runs with a
   read-only, no-network permission profile and ``command_execution``. It can
   still run arbitrary read-only shell commands inside that sandbox.
+
+Pi would also load extensions and instructions from that directory, which the
+agent being judged could have put there, so for the judge it does not. Its tools
+are not confined to that directory: they can read any file that you can.
 
 It costs more per verdict than ``judge`` — a multi-turn loop instead of a
 one-shot call — so the rule of thumb holds: deterministic ``file_exists`` and

@@ -74,6 +74,8 @@ discovery path, so the agent loads them without a plugin manifest:
      - :file:`.github/skills/`
    * - ``opencode``
      - :file:`.opencode/skills/`
+   * - ``pi``
+     - :file:`.pi/skills/`
 
 Real directory copies are used rather than symlinks, because some harnesses'
 bash sandboxes cannot traverse symlinks that point outside the working tree.
@@ -237,6 +239,35 @@ No harness-specific fields beyond the common ones; the per-task
   :file:`~/.agents/skills`, installed plugins and ``COPILOT_SKILLS_DIRS``. With
   ``COPILOT_HOME`` set, that directory stands for :file:`~/.copilot`, and
   :file:`~/.agents/skills` is not used.
+
+``pi``
+------
+
+No harness-specific fields beyond the common ones. Model ids include the
+provider, as in ``opencode-go/deepseek-v4.1-flash``; ``pi --list-models`` prints
+the ones you can use.
+
+Each attempt runs under a temporary Pi agent directory that holds only your
+credentials, your model definitions, your default model and your proxy and
+connection timeout settings. The rest of
+:file:`~/.pi/agent` stays out of the run, and so do the skills in
+:file:`~/.agents/skills`. Pass whatever a run does need through ``extra_args``:
+
+.. code-block:: yaml
+
+    providers:
+      pi:
+        extra_args: ["--thinking", "high", "--extension", "/path/to/extension.ts"]
+
+Two things worth knowing:
+
+- Pi has no tool for loading skills: the agent reads :file:`SKILL.md` instead,
+  so that is what counts as an invocation. A ``/skill:<name>`` prompt counts as
+  well.
+
+- MCP tools are called from scripts that the agent passes to Pi's ``codemode``
+  tool. The trajectory has a ``codemode`` call for each script, followed by the
+  calls the script made.
 
 .. _judge-config:
 
@@ -432,16 +463,17 @@ tools as such and each call can be graded.
 A server that fails to connect leaves the agent silently without its tools, so
 an attempt whose harness reports one is an ``error`` rather than a graded
 result. The statuses land in the attempt's :file:`attempt.json`. ``claude_code``,
-``copilot_cli`` and ``opencode`` each report them; ``codex_cli`` reports
-nothing, and under it a server that never came up surfaces as the task
+``copilot_cli`` and ``opencode`` each report them; ``codex_cli`` and ``pi``
+report nothing, and under them a server that never came up surfaces as the task
 failing.
 
 Assertions grade MCP tool calls through ``mcp_tool_called``,
 ``mcp_tool_not_called`` and ``first_mcp_tool``, naming the tool as the server
-announces it, whichever harness ran. Under the hood every call is spelled
-``mcp__<server>__<tool>``, so a server name is limited to letters, digits,
-``-`` and ``_``, the last of which can neither be doubled nor sit at either
-end.
+announces it, whichever harness ran. Punctuation in the tool's name is not
+compared, as ``get-doc`` against ``get_doc``: some harnesses replace it. Under
+the hood every call is spelled ``mcp__<server>__<tool>``, so a server name is
+limited to letters, digits, ``-`` and ``_``, the last of which can neither be
+doubled nor sit at either end.
 
 A full example
 ==============

@@ -44,3 +44,16 @@ def test_arguments_narrow_what_counts(cwd):
     )
     assert not r.pass_
     assert r.reason == "web/fetch called 2 times, 1 with matching arguments"
+
+
+def test_a_call_under_a_name_without_punctuation_counts(cwd):
+    run = run_result([assistant_turn(tool_call("mcp__my-files__delete_doc"))])
+
+    for config in ("delete-doc", {"server": "my-files", "tool": "delete-doc"}):
+        cfg = McpToolNotCalledConfig.model_validate(config)
+        assert not mcp_tool_not_called.check(cfg, run, cwd).pass_
+
+    other = McpToolNotCalledConfig.model_validate(
+        {"server": "other", "tool": "delete-doc"}
+    )
+    assert mcp_tool_not_called.check(other, run, cwd).pass_

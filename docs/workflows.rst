@@ -118,7 +118,7 @@ through one of two paths:
 - The normalized :file:`trajectory.json` under
   :file:`evals/runs/<run-id>/artifacts/<suite>/<task>/attempt-N/`. Plain JSON,
   the same shape on every harness, readable by anything — including your
-  current agent session. Codex CLI, Copilot CLI and OpenCode also archive
+  current agent session. Codex CLI, Copilot CLI, OpenCode and Pi also archive
   their own machine stream next to it, as :file:`raw_stream.jsonl`.
 
 **Judge reasoning.** Every judge verdict ships with its reasoning: inline in

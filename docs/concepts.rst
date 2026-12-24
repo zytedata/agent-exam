@@ -45,7 +45,7 @@ makes three attempts per task to expose non-determinism. Run artifacts land
 under :file:`evals/runs/<run-id>/`.
 
 The runtime that actually executes the skill is the **harness** — Claude Code,
-Codex CLI, Copilot CLI or OpenCode. agent-exam stages the same skill bundle
+Codex CLI, Copilot CLI, OpenCode or Pi. agent-exam stages the same skill bundle
 into each harness's project-skill discovery path and normalizes the resulting
 transcript. You will see the word *provider* in a few literal YAML and config
 keys; that is the internal name for the adapter that talks to a harness, so

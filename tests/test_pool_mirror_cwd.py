@@ -4,22 +4,27 @@ without silently dropping unrelated fixture/agent content."""
 
 from __future__ import annotations
 
+import pytest
+
 from agent_exam.pool import _mirror_cwd
 
 
-def test_mirror_cwd_prunes_only_skills_subdir_of_discovery_dirs(tmp_path):
+@pytest.mark.parametrize("discovery_dir", [".agents", ".pi"])
+def test_mirror_cwd_prunes_only_skills_subdir_of_discovery_dirs(
+    tmp_path, discovery_dir
+):
     src = tmp_path / "src"
     dst = tmp_path / "dst"
 
-    (src / ".agents" / "skills" / "probe-skill").mkdir(parents=True)
-    (src / ".agents" / "skills" / "probe-skill" / "SKILL.md").write_text("# skill")
-    (src / ".agents" / "notes.txt").write_text("agent deliverable")
+    (src / discovery_dir / "skills" / "probe-skill").mkdir(parents=True)
+    (src / discovery_dir / "skills" / "probe-skill" / "SKILL.md").write_text("# skill")
+    (src / discovery_dir / "notes.txt").write_text("agent deliverable")
     (src / "output.txt").write_text("agent output")
 
     _mirror_cwd(src, dst)
 
-    assert not (dst / ".agents" / "skills").exists()
-    assert (dst / ".agents" / "notes.txt").read_text() == "agent deliverable"
+    assert not (dst / discovery_dir / "skills").exists()
+    assert (dst / discovery_dir / "notes.txt").read_text() == "agent deliverable"
     assert (dst / "output.txt").read_text() == "agent output"
 
 

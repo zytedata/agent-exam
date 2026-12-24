@@ -7,6 +7,7 @@ from .codex_cli.provider import CodexCliProvider
 from .copilot_cli.provider import CopilotCliProvider
 from .dummy import DummyProvider
 from .opencode.provider import OpenCodeProvider
+from .pi.provider import PiProvider
 
 PROVIDERS: dict[str, type[Provider]] = {
     cls.name: cls
@@ -15,6 +16,7 @@ PROVIDERS: dict[str, type[Provider]] = {
         CodexCliProvider,
         CopilotCliProvider,
         OpenCodeProvider,
+        PiProvider,
         DummyProvider,
     )
 }
@@ -39,6 +41,7 @@ __all__ = [
     "CopilotCliProvider",
     "DummyProvider",
     "OpenCodeProvider",
+    "PiProvider",
     "Provider",
     "get_provider",
 ]

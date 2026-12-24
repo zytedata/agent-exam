@@ -322,8 +322,8 @@ generate for their positive cases.
 
 ``tool`` (required)
     Tool name, as the MCP server announces it. Any character other than a
-    letter, a digit, ``-`` and ``_`` is taken for ``_``, since some harnesses
-    call ``docs.search`` ``docs_search``.
+    letter, a digit and ``_`` is taken for ``_``, since some harnesses call
+    ``docs.search`` or ``docs-search`` ``docs_search``.
 
 ``server``
     The ``mcp_servers`` entry serving the tool. Without it, the tool counts on
@@ -444,8 +444,8 @@ Harness-specific blocks
 =======================
 
 A top-level mapping named after a harness holds configuration that is only
-meaningful for that harness: ``claude_code:``, ``codex_cli:``, ``copilot_cli:``
-and ``opencode:``. Unknown keys inside one fail at task-load time, which
+meaningful for that harness: ``claude_code:``, ``codex_cli:``, ``copilot_cli:``,
+``opencode:`` and ``pi:``. Unknown keys inside one fail at task-load time, which
 catches typos like ``allow_tools``.
 
 The literal YAML keyword ``providers:`` used in :ref:`meta-fields
@@ -592,3 +592,23 @@ availability values
 in its documentation. Some models use ``apply_patch`` instead of ``create`` and
 ``edit``. ``shell``, ``read`` and ``write`` are kinds of permission rather than
 names of tools, and do not work here.
+
+``pi``
+------
+
+.. code-block:: yaml
+
+    pi:
+      allowed_tools:
+        - bash
+        - write
+
+``allowed_tools``
+    Tools passed to ``--tools``, which takes them away from the model when they
+    are not listed. ``read`` is added when there are skills to load, and
+    ``codemode`` when there are MCP servers, whose tools are called through it.
+    Without a list the agent has Pi's defaults: ``read``, ``bash``, ``edit`` and
+    ``write``. With an empty one it has none of them.
+
+Entries can also amend the defaults instead of replacing them, if all of them
+start with ``+`` or ``-``: ``["-bash", "+grep"]``.

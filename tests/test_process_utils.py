@@ -12,6 +12,7 @@ import pytest
 from agent_exam.providers import process_utils
 from agent_exam.providers.process_utils import (
     end_worker,
+    feed_stdin,
     kill_if_orphaned,
     kill_leftovers,
     wait_or_terminate,
@@ -40,6 +41,14 @@ class _Interrupted:
             self._times -= 1
             raise KeyboardInterrupt
         return self._process.wait(timeout=timeout)
+
+
+def test_feed_stdin_outlives_a_process_that_does_not_read():
+    """Its exit code and stderr are what tell the story."""
+    process = subprocess.Popen(["true"], stdin=subprocess.PIPE)
+    process.wait(timeout=10)
+
+    feed_stdin(process, "x" * 200_000)
 
 
 def test_wait_or_terminate_returns_false_on_clean_exit():

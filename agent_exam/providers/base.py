@@ -73,6 +73,15 @@ class Provider:
     #: should not run LLM probes without an explicit configured model.
     omitted_model_label: ClassVar[str | None] = None
 
+    def judge_options(self) -> dict:
+        """Provider options for the plain ``judge`` assertion, which has
+        nothing to do but answer the prompt.
+
+        For a harness that would otherwise let the judge act on what it reads
+        in a transcript.
+        """
+        return {}
+
     def judge_agent_options(self) -> dict:
         """Provider options for the cwd-aware ``judge_agent`` assertion.
 

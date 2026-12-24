@@ -206,7 +206,7 @@ def _stage_attempt_cwd(task: Task, evals_dir: Path, attempt_cwd: Path) -> None:
         _copy_fixture(fixture_src, attempt_cwd)
 
 
-_SKILL_DISCOVERY_DIRS = frozenset({".opencode", ".claude", ".github", ".agents"})
+_SKILL_DISCOVERY_DIRS = frozenset({".opencode", ".claude", ".github", ".agents", ".pi"})
 
 
 def _mirror_cwd(src: Path, dst: Path) -> None:
@@ -222,8 +222,8 @@ def _mirror_cwd(src: Path, dst: Path) -> None:
     down to the next symlink to a directory.
 
     Skill-discovery directories (``.opencode/skills``, ``.claude/skills``,
-    ``.github/skills``, ``.agents/skills``) are skipped so archives stay
-    small.
+    ``.github/skills``, ``.agents/skills``, ``.pi/skills``) are skipped so
+    archives stay small.
     """
     root = src.resolve()
     links: dict[Path, Path] = {}

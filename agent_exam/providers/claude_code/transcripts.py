@@ -34,6 +34,7 @@ from ...schemas import (
     Turn,
 )
 from ...trajectory_walk import iter_tool_calls, record_detected_tool
+from ..content_blocks import summarize_block
 from .skill_detect import detect_from_input
 
 if TYPE_CHECKING:
@@ -104,21 +105,6 @@ def _is_tool_result_only(content: list) -> bool:
     return all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
-def _summarize_block(block: dict) -> str:
-    """Stand in for a tool result block whose payload the trajectory drops,
-    naming its type and, when known, its media type and decoded size, so a
-    judge can tell that something came back and what it was.
-    """
-    source = block.get("source")
-    source = source if isinstance(source, dict) else block
-    details = [d for d in (source.get("media_type") or source.get("mimeType"),) if d]
-    data = source.get("data")
-    if isinstance(data, str):
-        details.append(f"{len(data) * 3 // 4} bytes")
-    suffix = f": {', '.join(details)}" if details else ""
-    return f"[{block.get('type') or 'content'}{suffix}]"
-
-
 def _collect_tool_results(entries: list[dict]) -> dict[str, dict]:
     """Map tool_use_id → {result, is_error, ts}."""
     results: dict[str, dict] = {}
@@ -144,7 +130,7 @@ def _collect_tool_results(entries: list[dict]) -> dict[str, dict]:
                         if b.get("type") == "text":
                             parts.append(b.get("text", ""))
                         else:
-                            parts.append(_summarize_block(b))
+                            parts.append(summarize_block(b))
                 result_str = "\n".join(parts) if parts else json.dumps(content)
             elif isinstance(content, str):
                 result_str = content

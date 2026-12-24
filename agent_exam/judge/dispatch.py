@@ -86,6 +86,7 @@ def _reply(result: RunResult) -> str:
 
 def call_judge(jc: JudgeCall, prompt: str) -> str:
     """Invoke the judge, return the last assistant turn's text."""
+    options = {**jc.provider_options, **jc.provider.judge_options()}
     with tempfile.TemporaryDirectory(prefix="agent-exam-judge-") as tmp:
         # A directory of its own, since harness adapters keep files next to it.
         cwd = Path(tmp) / "cwd"
@@ -95,7 +96,7 @@ def call_judge(jc: JudgeCall, prompt: str) -> str:
                 prompt=prompt,
                 model=jc.judge_model,
                 cwd=cwd,
-                provider_options=jc.provider_options,
+                provider_options=options,
                 stop_on_first_trigger=False,
                 timeout_seconds=jc.timeout_seconds,
             )

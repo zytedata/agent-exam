@@ -9,6 +9,8 @@ Some fixes change how runs are graded: an eval that passed because of a bug may
 now fail, and token, context and cost numbers may differ from those of earlier
 runs.
 
+-   Added support for `Pi <https://pi.dev>`__, as the ``pi`` harness.
+
 Requirements
 ------------
 
@@ -104,10 +106,11 @@ MCP servers
     tool named after its server, such as ``notion-search`` on a server called
     ``notion``, tripped it.
 
--   MCP tools with a dot or another special character in their name, such as
-    ``docs.search``, can be named the way the server announces them on every
-    harness. Claude Code and OpenCode call that one ``docs_search``, which was
-    the only name that matched there. Both now do.
+-   MCP tools with punctuation in their name, such as ``docs.search``, can be
+    named the way the server announces them on every harness. Claude Code and
+    OpenCode call that one ``docs_search``, which was the only name that matched
+    there. Both now do, as punctuation is no longer compared: for example,
+    ``mcp_tool_not_called: get-doc`` now fails on a call to ``get_doc``.
 
 -   An OAuth token endpoint that answers with something other than JSON is now
     reported as such, instead of ending ``doctor`` or the run with a traceback.
