@@ -14,6 +14,8 @@ Requirements
 
 -   Dropped support for Python 3.10, which no longer gets security fixes.
 
+-   Added support for Python 3.15.
+
 -   New dependencies: ``anyio``, ``httpx2`` and ``mcp``. ``pydantic`` 2.12 or
     later is now required. As ``mcp`` has to be 2.2.0 or later, agent-exam can no
     longer be installed in the same environment as a project that needs
