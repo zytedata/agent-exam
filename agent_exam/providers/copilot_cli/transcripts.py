@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
+from ...clock import epoch_seconds
 from ...mcp import join_canonical_tool_name
 from ...schemas import (
     Metrics,
@@ -215,17 +215,10 @@ def _failure_status(code: str | None) -> Literal["error", "permission_denied"]:
 
 def _ts(event: dict) -> float | None:
     ts = event.get("timestamp")
-    if isinstance(ts, str):
-        # ISO-8601 strings: convert to epoch seconds for consistency.
-        try:
-            dt = datetime.fromisoformat(ts)
-            return dt.timestamp()
-        except Exception:
-            return None
     if isinstance(ts, (int, float)):
         # Copilot CLI emits millisecond epoch in some events; normalise to seconds.
         return ts / 1000.0 if ts > 1e10 else ts
-    return None
+    return epoch_seconds(ts)
 
 
 def _build_metrics(

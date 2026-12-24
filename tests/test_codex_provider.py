@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from agent_exam.config import ProviderConfig, tomllib
+from agent_exam.config import ProviderConfig
 from agent_exam.errors import (
     FrameworkError,
     ProviderTimeout,

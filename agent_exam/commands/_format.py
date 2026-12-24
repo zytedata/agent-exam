@@ -83,7 +83,6 @@ def fmt_iso_age(iso: str, now: datetime | None = None) -> str:
     if not iso:
         return ""
     try:
-        # Accept both "Z" and offset forms.
         ts = datetime.fromisoformat(iso)
     except ValueError:
         return iso
