@@ -584,3 +584,41 @@ def test_a_session_that_names_no_skill_goes_on(tmp_path):
     state = StreamState(thread_id="t1")
     _poll_session_for_skill(state, {"CODEX_HOME": str(tmp_path)})
     assert not state.kill_signal.is_set()
+
+
+def test_stream_detected_skill_survives_user_only_rollout(tmp_path, ctx):
+    """If Codex is stopped right after a skill read before writing an assistant
+    turn to its rollout JSONL, the stream-detected skill must still be kept."""
+    from agent_exam.assertions import first_skill, skill_not_invoked
+    from agent_exam.providers.codex_cli.transcripts import build_run_result
+
+    sessions_dir = tmp_path / "sessions" / "2026" / "12" / "29"
+    sessions_dir.mkdir(parents=True)
+    rollout = sessions_dir / "rollout-2026-12-29T00-00-00-t-user-only.jsonl"
+    rollout.write_text(
+        '{"type":"session_meta","payload":{"id":"t-user-only"}}\n'
+        '{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
+        encoding="utf-8",
+    )
+    inv = SkillInvocation(
+        skill_name="demo",
+        trigger_kind="skill_md_read",
+        triggered_by_tool_use_id="item_1",
+    )
+    state = StreamState(thread_id="t-user-only")
+    result = build_run_result(
+        state,
+        wall_time_seconds=0.5,
+        stream_detected_skill=inv,
+        interrupted=True,
+        env={"CODEX_HOME": str(tmp_path)},
+    )
+    assert [s.skill_name for t in result.trajectory for s in t.skill_invocations] == [
+        "demo"
+    ]
+    assert first_skill.check(
+        first_skill.FirstSkillConfig(skill="demo"), result, tmp_path, ctx
+    ).pass_
+    assert not skill_not_invoked.check(
+        skill_not_invoked.SkillNotInvokedConfig(skill="demo"), result, tmp_path, ctx
+    ).pass_
