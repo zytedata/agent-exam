@@ -22,6 +22,7 @@ from ..judge import (
     parse_verdict,
     verdict_passes,
 )
+from ..judge.cache import options_signature
 from ..judge.format_trajectory import final_output_text
 from ..mcp import is_mcp_tool_target, mcp_tool_target
 from ..schemas import AssertionResult
@@ -100,7 +101,14 @@ def judge_criterion(
         include_trajectory,
         inspect_cwd=bool(environment),
     )
-    key = key_for(prompt, judge.provider.name, judge.judge_model, *environment)
+    options_sig = options_signature(judge.provider_options)
+    key = key_for(
+        prompt,
+        judge.provider.name,
+        judge.judge_model,
+        f"options={options_sig}",
+        *environment,
+    )
     cached = cache.get(key) if cache is not None else None
     if cached is not None:
         verdict, reasoning = cached["verdict"], cached.get("reasoning", "")
