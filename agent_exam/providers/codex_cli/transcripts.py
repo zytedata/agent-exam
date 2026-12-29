@@ -995,6 +995,13 @@ def _attach_skill_invocations(
         if turn.role == "assistant":
             turn.skill_invocations.extend(invocations)
             return
+    trajectory.append(
+        Turn(
+            role="assistant",
+            content=[],
+            skill_invocations=list(invocations),
+        )
+    )
 
 
 def _trajectory_has_invocation(
