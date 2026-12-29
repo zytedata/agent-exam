@@ -208,6 +208,34 @@ def test_cache_miss_on_different_judge_provider(tmp_path, cwd):
     assert r.details["cache"] == "miss"
 
 
+def test_cache_miss_on_different_provider_options(tmp_path, cwd):
+    from agent_exam.judge.cache import key_for
+
+    ctx = _context(tmp_path / "c.json")
+    traj = _trajectory("same output")
+    # A legacy cache entry stored before options were keyed must not be reused
+    # once options are cleared/changed.
+    r1 = judge.check(_cfg(), run_result(traj), cwd, context=ctx)
+    legacy_key = key_for(
+        ctx.judge_call.provider.invocations[0]["prompt"],
+        ctx.judge_call.provider.name,
+        ctx.judge_call.judge_model,
+    )
+    assert r1.details["cache"] == "miss"
+    assert ctx.judge_cache.get(legacy_key) is None
+    # Empty extra_args normalizes to the same key as unset options.
+    ctx.judge_call.provider_options = {"extra_args": []}
+    r2 = judge.check(_cfg(), run_result(traj), cwd, context=ctx)
+    assert r2.details["cache"] == "hit"
+    # Non-empty options or different flag order must bust the cache.
+    ctx.judge_call.provider_options = {"extra_args": ["--variant", "high"]}
+    r3 = judge.check(_cfg(), run_result(traj), cwd, context=ctx)
+    assert r3.details["cache"] == "miss"
+    ctx.judge_call.provider_options = {"extra_args": ["high", "--variant"]}
+    r4 = judge.check(_cfg(), run_result(traj), cwd, context=ctx)
+    assert r4.details["cache"] == "miss"
+
+
 @pytest.mark.parametrize("reply", ["", " \n"])
 def test_a_judge_without_a_reply_is_an_error(tmp_path, cwd, reply):
     ctx = _context(tmp_path / "c.json", response=reply)

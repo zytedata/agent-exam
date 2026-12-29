@@ -50,6 +50,22 @@ def tools_signature(tools: tuple[str, ...] | list[str]) -> str:
     return hashlib.sha256(",".join(sorted(tools)).encode("utf-8")).hexdigest()[:8]
 
 
+def options_signature(provider_options: dict | None) -> str:
+    """Stable serialization of non-empty judge provider options.
+
+    An empty dict and ``{"extra_args": []}`` both normalize to ``""`` so
+    default runs keep the same cache key.
+    """
+    if not provider_options:
+        return ""
+    normalized = {
+        k: v for k, v in provider_options.items() if not (k == "extra_args" and not v)
+    }
+    if not normalized:
+        return ""
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+
 def key_for(prompt: str, provider: str, model: str, *environment: str) -> str:
     """Cache key of a judge call: everything its verdict depends on.
 
